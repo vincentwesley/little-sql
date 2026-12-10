@@ -603,6 +603,7 @@ impl<'a> Binder<'a> {
                         name: format!("column{i}"),
                         aff: Affinity::Blob,
                         coll: Collation::Binary,
+                        declared: false,
                     })
                     .collect();
                 Ok(Query {
@@ -1091,6 +1092,7 @@ impl<'a> Binder<'a> {
                 name: n.to_string(),
                 aff: Affinity::Blob,
                 coll: Collation::Binary,
+                declared: true,
             })
             .collect();
         let q = Query {
@@ -1564,7 +1566,7 @@ impl<'a> Binder<'a> {
             })?;
             let l = self.make_col(&scope.sources[lsrc], lcol);
             let r = self.make_col(&scope.sources[right], rcol);
-            let aff = cmp_affinity(affinity(&l), affinity(&r));
+            let aff = cmp_affinity_exprs(&l, &r);
             let coll = cmp_collation(&l, &r);
             bound.push((
                 Expr::Cmp {
@@ -1667,6 +1669,7 @@ impl<'a> Binder<'a> {
                                 name: c.name.clone(),
                                 aff: c.aff,
                                 coll: c.coll,
+                                declared: true,
                             });
                             col_asts.push(None);
                         }
@@ -1700,6 +1703,7 @@ impl<'a> Binder<'a> {
                         name,
                         aff: affinity(&e),
                         coll: collation(&e).map_or(Collation::Binary, |c| c.0),
+                        declared: decl_affinity(&e).is_some(),
                     });
                     results.push(e);
                     col_asts.push(Some(expr.clone()));
@@ -2153,7 +2157,7 @@ impl<'a> Binder<'a> {
     }
 
     fn cmp(&mut self, op: BinaryOp, l: Expr, r: Expr) -> Expr {
-        let aff = cmp_affinity(affinity(&l), affinity(&r));
+        let aff = cmp_affinity_exprs(&l, &r);
         let coll = cmp_collation(&l, &r);
         Expr::Cmp {
             op,
@@ -2202,14 +2206,8 @@ impl<'a> Binder<'a> {
                 let e = self.bind_expr(expr)?;
                 let lo = self.bind_expr(lo)?;
                 let hi = self.bind_expr(hi)?;
-                let lo_cmp = (
-                    cmp_affinity(affinity(&e), affinity(&lo)),
-                    cmp_collation(&e, &lo),
-                );
-                let hi_cmp = (
-                    cmp_affinity(affinity(&e), affinity(&hi)),
-                    cmp_collation(&e, &hi),
-                );
+                let lo_cmp = (cmp_affinity_exprs(&e, &lo), cmp_collation(&e, &lo));
+                let hi_cmp = (cmp_affinity_exprs(&e, &hi), cmp_collation(&e, &hi));
                 Expr::Between {
                     e: Box::new(e),
                     lo: Box::new(lo),
@@ -2313,10 +2311,7 @@ impl<'a> Binder<'a> {
                     let when = self.bind_expr(w)?;
                     let then = self.bind_expr(t)?;
                     let (aff, coll) = match &operand {
-                        Some(o) => (
-                            cmp_affinity(affinity(o), affinity(&when)),
-                            cmp_collation(o, &when),
-                        ),
+                        Some(o) => (cmp_affinity_exprs(o, &when), cmp_collation(o, &when)),
                         None => (Affinity::Blob, Collation::Binary),
                     };
                     out.push(CaseWhen {
@@ -2387,7 +2382,13 @@ impl<'a> Binder<'a> {
                 sub.query.cols.len()
             )));
         }
-        let aff = cmp_affinity(affinity(&e), sub.query.cols[0].aff);
+        let c0 = &sub.query.cols[0];
+        let aff = cmp_affinity_of(
+            decl_affinity(&e),
+            affinity(&e),
+            c0.declared.then_some(c0.aff),
+            c0.aff,
+        );
         let coll = collation(&e).map_or(sub.query.cols[0].coll, |c| c.0);
         Ok(Expr::InSub {
             e: Box::new(e),

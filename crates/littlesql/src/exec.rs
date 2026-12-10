@@ -1225,8 +1225,35 @@ impl<'a> Exec<'a> {
                             out[rows[k]] = st.finish()?;
                         }
                     } else {
+                        // SQLite slides the frame by adding rows as they
+                        // enter and removing them as they leave; once a
+                        // non-integer has entered, sum() stays real for the
+                        // rest of the partition. (With EXCLUDE it recomputes,
+                        // as done here for every frame.)
+                        let sliding = w.frame.exclude == crate::sql::ast::Exclude::NoOthers
+                            && f == AggFunc::Sum
+                            && !w.distinct;
+                        let mut entered: i64 = -1;
+                        let mut approx = false;
                         for k in 0..m {
                             let (s, e) = frame(k);
+                            if sliding {
+                                while entered < e {
+                                    entered += 1;
+                                    let r = rows[entered as usize];
+                                    if keep[r] {
+                                        let v = &args[r][0];
+                                        if !v.is_null()
+                                            && !matches!(
+                                                v.clone().apply_numeric_for_compare(),
+                                                Value::Int(_)
+                                            )
+                                        {
+                                            approx = true;
+                                        }
+                                    }
+                                }
+                            }
                             let mut st = AggState::new(f, w.distinct, w.coll);
                             let mut j = s;
                             while j <= e {
@@ -1236,7 +1263,11 @@ impl<'a> Exec<'a> {
                                 }
                                 j += 1;
                             }
-                            out[rows[k]] = st.finish()?;
+                            let v = st.finish()?;
+                            out[rows[k]] = match v {
+                                Value::Int(i) if approx => Value::Real(i as f64),
+                                v => v,
+                            };
                         }
                     }
                 }
@@ -2276,6 +2307,9 @@ impl<'a> Exec<'a> {
             } => {
                 let v = self.eval(e)?;
                 let p = self.eval(pat)?;
+                if matches!(op, LikeOp::Like | LikeOp::Glob) && crate::func::like_blob(&v, &p) {
+                    return Ok(bool_value(Some(*negated)));
+                }
                 let esc = match esc {
                     Some(x) => {
                         let ev = self.eval(x)?;

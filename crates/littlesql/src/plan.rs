@@ -127,6 +127,9 @@ pub struct ColInfo {
     pub name: String,
     pub aff: Affinity,
     pub coll: Collation,
+    /// The column carries an affinity of its own (it is a table column, a
+    /// CAST, ...), as opposed to an expression with none.
+    pub declared: bool,
 }
 
 pub struct Query {
@@ -417,6 +420,40 @@ pub fn cmp_collation(l: &Expr, r: &Expr) -> Collation {
         (_, Some((c, _))) => c,
         _ => Collation::Binary,
     }
+}
+
+/// SQLite's sqlite3ExprAffinity: the affinity an expression carries, if
+/// any. Table columns always have one (a column with no declared type, or
+/// declared BLOB, has BLOB affinity), as do CASTs and scalar subqueries
+/// over such expressions; literals and other expressions have none.
+pub fn decl_affinity(e: &Expr) -> Option<Affinity> {
+    match e {
+        Expr::Col { aff, .. } | Expr::Gen { aff, .. } | Expr::Cast(_, aff) => Some(*aff),
+        Expr::Collate(inner, _) => decl_affinity(inner),
+        Expr::Subquery(s) => s.query.cols.first().filter(|c| c.declared).map(|c| c.aff),
+        _ => None,
+    }
+}
+
+/// The affinity to apply to both sides of a comparison of `l` and `r`.
+/// Unlike [`cmp_affinity`], this tells BLOB affinity (a typeless column)
+/// from no affinity: a BLOB column compared with a TEXT one converts
+/// neither side.
+pub fn cmp_affinity_of(
+    l: Option<Affinity>,
+    la: Affinity,
+    r: Option<Affinity>,
+    ra: Affinity,
+) -> Affinity {
+    match (l, r) {
+        (Some(x), Some(y)) if !x.is_numeric() && !y.is_numeric() => Affinity::Blob,
+        _ => cmp_affinity(la, ra),
+    }
+}
+
+/// [`cmp_affinity_of`] for two expressions.
+pub fn cmp_affinity_exprs(l: &Expr, r: &Expr) -> Affinity {
+    cmp_affinity_of(decl_affinity(l), affinity(l), decl_affinity(r), affinity(r))
 }
 
 /// Affinity applied to both operands of a comparison.

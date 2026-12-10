@@ -703,8 +703,18 @@ fn f_unicode(a: &[Value]) -> Result<Value> {
     })
 }
 
+/// Like the reference sqlite3 (built with SQLITE_LIKE_DOESNT_MATCH_BLOBS,
+/// as Debian and Ubuntu builds are), LIKE and GLOB never match a BLOB, on
+/// either side; this is decided before NULLs or the escape are looked at.
+pub fn like_blob(a: &Value, b: &Value) -> bool {
+    matches!(a, Value::Blob(_)) || matches!(b, Value::Blob(_))
+}
+
 fn f_like(a: &[Value]) -> Result<Value> {
     // like(pattern, string [, escape])
+    if like_blob(&a[0], &a[1]) {
+        return Ok(Value::Int(0));
+    }
     if a[0].is_null() || a[1].is_null() {
         return Ok(Value::Null);
     }
@@ -719,6 +729,9 @@ fn f_like(a: &[Value]) -> Result<Value> {
 }
 
 fn f_glob(a: &[Value]) -> Result<Value> {
+    if like_blob(&a[0], &a[1]) {
+        return Ok(Value::Int(0));
+    }
     if a[0].is_null() || a[1].is_null() {
         return Ok(Value::Null);
     }
