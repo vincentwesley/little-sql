@@ -20,7 +20,7 @@ checks, verified from a fresh clone of `claude/nice-brown-acniv0` (1 min
 | sqllogictest CI sample (49 files), read mode | 240,267 | 0 | 100.00 % |
 | Differential tests vs sqlite3 3.45.1 (21 files, 6 fixtures) | 443 | 0 | 100.00 % |
 | Planner: plans identical to sqlite3's `EXPLAIN QUERY PLAN` | 57 | 0 | — |
-| Shell scripts identical to sqlite3 (`tests/shell`) | 30 | 0 | — |
+| Shell scripts identical to sqlite3 (`tests/shell`) | 31 | 0 | — |
 
 Reference: sqlite3 3.45.1 (DECISIONS D25). Numbers come from
 `docs/results/*.json` via `node scripts/publish-results.mjs`; never edit them

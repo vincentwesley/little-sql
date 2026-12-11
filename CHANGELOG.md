@@ -11,7 +11,7 @@ browser playground.
 - sqllogictest, the SQLite project's corpus: 100 % of 5,939,879 applicable
   records with Little SQL running every statement, and 100 % of 5,729,099
   queries on files written by sqlite3.
-- 443/443 differential tests, 57/57 query plans and 30 whole shell scripts
+- 443/443 differential tests, 57/57 query plans and 31 whole shell scripts
   identical to sqlite3's output.
 
 **What it does:**
