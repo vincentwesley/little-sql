@@ -2632,45 +2632,59 @@ fn delete(db: &Database, del: &ast::Delete) -> Result<ResultSet> {
     if triggered || !del.returning.is_empty() || del.where_.as_ref().is_some_and(has_subquery) {
         in_key_order(&table, &mut rows);
     }
-    for (rowid, row, _) in &rows {
-        if triggered {
-            let tr = trigger_row(&table, None, Some((*rowid, row)));
-            if !fire(
-                db,
-                &table.name,
-                TriggerTiming::Before,
-                Event::Delete,
-                &[],
-                &tr,
-            )? {
-                continue;
+    // The row as it is now: an earlier trigger may have removed or
+    // changed it, and SQLite skips rows that are gone.
+    let current = |rowid: i64, row: &[Value]| -> Result<Option<Vec<Value>>> {
+        if table.without_rowid {
+            let pk = table.pk_index.clone().unwrap();
+            let key: Vec<Value> = pk.cols.iter().map(|c| row[c.col].clone()).collect();
+            match ins.find_entry(&pk, &key)? {
+                Some(e) => Ok(Some(ins.wr_row(&e)?)),
+                None => Ok(None),
             }
-            // A BEFORE trigger may already have removed or changed the row.
-            if !table.without_rowid {
-                match ins.row_at(*rowid)? {
-                    Some(now) => {
-                        ins.delete_row(*rowid, &now)?;
-                    }
-                    None => continue,
-                }
-            } else {
-                ins.delete_row(*rowid, row)?;
-            }
-            ret.add(db, &table, *rowid, row)?;
-            fire(
-                db,
-                &table.name,
-                TriggerTiming::After,
-                Event::Delete,
-                &[],
-                &tr,
-            )?;
         } else {
+            ins.row_at(rowid)
+        }
+    };
+    let mut changes = 0;
+    for (rowid, row, _) in &rows {
+        if !triggered {
             ins.delete_row(*rowid, row)?;
             ret.add(db, &table, *rowid, row)?;
+            changes += 1;
+            continue;
         }
+        let Some(row) = current(*rowid, row)? else {
+            continue;
+        };
+        let tr = trigger_row(&table, None, Some((*rowid, &row)));
+        if !fire(
+            db,
+            &table.name,
+            TriggerTiming::Before,
+            Event::Delete,
+            &[],
+            &tr,
+        )? {
+            continue;
+        }
+        // The BEFORE trigger itself may have removed or changed the row.
+        let Some(now) = current(*rowid, &row)? else {
+            continue;
+        };
+        ins.delete_row(*rowid, &now)?;
+        ret.add(db, &table, *rowid, &now)?;
+        changes += 1;
+        fire(
+            db,
+            &table.name,
+            TriggerTiming::After,
+            Event::Delete,
+            &[],
+            &tr,
+        )?;
     }
-    Ok(ret.finish(rows.len() as u64))
+    Ok(ret.finish(changes))
 }
 
 fn update(db: &Database, up: &ast::Update) -> Result<ResultSet> {
