@@ -11,7 +11,7 @@ browser playground.
 - sqllogictest, the SQLite project's corpus: 100 % of 5,939,879 applicable
   records with Little SQL running every statement, and 100 % of 5,729,099
   queries on files written by sqlite3.
-- 443/443 differential tests, 57/57 query plans and 18 whole shell scripts
+- 443/443 differential tests, 57/57 query plans and 30 whole shell scripts
   identical to sqlite3's output.
 
 **What it does:**
@@ -34,6 +34,14 @@ browser playground.
   counts.
 - A WebAssembly playground with a demo database of Singapore HDB resale
   prices, per-query plans, writes and download.
+
+**Final hardening:** differential fuzzing against sqlite3 (thousands of
+random queries, write workloads and scalar expressions) found and fixed
+per-constraint `ON CONFLICT` clauses, SQLite's constraint-check order,
+BLOB-affinity comparisons, AUTOINCREMENT with skipped rows, several
+`ALTER TABLE` edge cases, and printf / math / date function details;
+`timediff()` and `soundex()` were added. The playground gained copy as
+CSV, one-click table queries, a mobile layout and accessible tabs.
 
 **Known limits:** joins use simpler planning heuristics than SQLite (same
 answers, sometimes different plans), no `jsonb_*` functions, no foreign key

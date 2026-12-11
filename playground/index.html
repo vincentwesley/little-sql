@@ -13,15 +13,15 @@
     <h1>Little SQL</h1>
     <p>A SQL engine written from scratch in Rust, compiled to WebAssembly. It reads real SQLite files; everything runs in your browser.</p>
   </div>
-  <nav>
-    <button class="tab active" data-page="query">Query</button>
-    <button class="tab" data-page="tests">Test results</button>
-    <button class="tab" data-page="about">About</button>
+  <nav role="tablist" aria-label="Pages">
+    <button class="tab active" role="tab" id="tab-query" aria-controls="page-query" aria-selected="true" data-page="query">Query</button>
+    <button class="tab" role="tab" id="tab-tests" aria-controls="page-tests" aria-selected="false" tabindex="-1" data-page="tests">Test results</button>
+    <button class="tab" role="tab" id="tab-about" aria-controls="page-about" aria-selected="false" tabindex="-1" data-page="about">About</button>
   </nav>
 </header>
 
 <main>
-<section id="page-query" class="page active">
+<section id="page-query" class="page active" role="tabpanel" aria-labelledby="tab-query">
   <aside id="sidebar">
     <div class="db-picker">
       <label for="db-select">Database</label>
@@ -31,11 +31,14 @@
         <option value="file">Open a file…</option>
       </select>
       <input type="file" id="file-input" accept=".db,.sqlite,.sqlite3,.db3,application/vnd.sqlite3,application/x-sqlite3" hidden>
-      <p id="db-status" class="muted">Loading…</p>
+      <p id="db-status" class="muted" aria-live="polite">Loading…</p>
       <button id="download" class="link" type="button" title="Save the current database, with any changes you made, as a SQLite file">Download this database</button>
     </div>
-    <h2>Schema</h2>
-    <div id="schema" class="schema"></div>
+    <details id="schema-box" open>
+      <summary><h2>Schema</h2></summary>
+      <p class="muted schema-hint">Select a name to see its columns; ▶ queries it.</p>
+      <div id="schema" class="schema"></div>
+    </details>
   </aside>
 
   <div id="workspace">
@@ -43,20 +46,20 @@
       <label for="examples">Examples</label>
       <select id="examples"></select>
       <span class="spacer"></span>
-      <span class="muted hint">Ctrl+Enter runs</span>
-      <button id="run" class="primary">Run</button>
+      <span class="muted hint" id="run-hint">Ctrl+Enter runs</span>
+      <button id="run" class="primary" type="button" aria-describedby="run-hint">Run</button>
     </div>
     <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="SQL"></textarea>
 
     <div id="output">
-      <div id="status" class="status muted">Ready.</div>
-      <div id="error" class="error" hidden></div>
+      <div id="status" class="status muted" aria-live="polite">Starting the engine…</div>
+      <div id="error" class="error" role="alert" hidden></div>
       <div id="results"></div>
     </div>
   </div>
 </section>
 
-<section id="page-tests" class="page">
+<section id="page-tests" class="page" role="tabpanel" aria-labelledby="tab-tests">
   <div class="prose">
     <h2>Test pass rate by feature</h2>
     <p id="tests-summary" class="muted">Loading…</p>
@@ -64,7 +67,7 @@
   </div>
 </section>
 
-<section id="page-about" class="page">
+<section id="page-about" class="page" role="tabpanel" aria-labelledby="tab-about">
   <div class="prose">
     <h2>What this is</h2>
     <p>Little SQL is a small database engine written from scratch: a reader for the SQLite file format, B-tree traversal, a SQL parser, a query planner that uses indexes, and an executor for joins, grouping, ordering, aggregates and subqueries. It has no dependencies. This page runs it as WebAssembly in a web worker.</p>

@@ -636,3 +636,34 @@ before the four bytes the reader checks for: CREATE INDEX on a non-empty
 table failed with "database disk image is malformed". Cells are now
 padded to four bytes when written and copied, and the integrity check
 counts them the same way. Found by the random planner workloads.
+
+## D48. Constraints are checked in SQLite's order, with their own resolutions
+
+When a row breaks more than one constraint, which error is reported (and,
+under REPLACE or IGNORE, which rows go) depends on the order the checks
+run. Little SQL follows sqlite3GenerateConstraintChecks: NOT NULL, then
+CHECK (after the BEFORE triggers, whose NEW row has affinity applied),
+then the rowid, then the unique indexes newest first, with the ones that
+resolve by REPLACE moved last. An automatic index's age is its number
+(`sqlite_autoindex_t_N`); a WITHOUT ROWID primary key takes a number of
+its own though it is not stored, so the stored ones start at 2, as in
+SQLite. Each PRIMARY KEY, UNIQUE and NOT NULL constraint keeps its own
+`ON CONFLICT` clause, which the statement's `OR ...` overrides; FAIL
+keeps the statement's earlier changes and ROLLBACK ends the transaction.
+CHECK expressions, partial-index WHERE clauses, generated columns, upsert
+and RETURNING see each column's affinity and collation. All of this was
+found by fuzzing write workloads against sqlite3 and comparing output,
+`.dump` and the integrity check.
+
+## D49. Scalar functions copy SQLite's argument handling, quirks included
+
+Fuzzing scalar expressions against sqlite3 showed the differences are in
+how arguments are read, not in the arithmetic. Little SQL now does as
+SQLite does: math functions give NULL for text that is not wholly a number
+(`sqlite3_value_numeric_type`); `log(B, X)` checks only B and reads X from
+its prefix; `substr` and `round` read 32-bit ints; `%` takes each operand's
+integer value (`1 % '1e3'` is 0.0); `printf` returns NULL if it wrote
+nothing and stops at an unknown conversion; `quote()` writes all decoded
+digits when 15 do not hold the value; `likelihood()` wants a float literal;
+`coalesce`, `ifnull` and `iif` evaluate lazily. Copying the quirks keeps
+answers identical, which is the point of the project.

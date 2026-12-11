@@ -227,6 +227,9 @@ and deliberately left as they are:
 - Foreign keys are parsed but not enforced, which is also SQLite's default.
 - Concurrent access from several processes: Little SQL takes no file locks.
   Use one process at a time.
+- Text is stored as valid UTF-8: invalid byte sequences in text (from a
+  blob cast to text, for example) read back as U+FFFD, where SQLite keeps
+  the raw bytes.
 
 ## Performance
 

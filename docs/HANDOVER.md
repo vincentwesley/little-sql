@@ -20,7 +20,7 @@ checks, verified from a fresh clone of `claude/nice-brown-acniv0` (1 min
 | sqllogictest CI sample (49 files), read mode | 240,267 | 0 | 100.00 % |
 | Differential tests vs sqlite3 3.45.1 (21 files, 6 fixtures) | 443 | 0 | 100.00 % |
 | Planner: plans identical to sqlite3's `EXPLAIN QUERY PLAN` | 57 | 0 | — |
-| Shell scripts identical to sqlite3 (`tests/shell`) | 18 | 0 | — |
+| Shell scripts identical to sqlite3 (`tests/shell`) | 30 | 0 | — |
 
 Reference: sqlite3 3.45.1 (DECISIONS D25). Numbers come from
 `docs/results/*.json` via `node scripts/publish-results.mjs`; never edit them
@@ -90,6 +90,16 @@ by hand.
 - `excluded.<generated column>` in an upsert reads NULL; SQLite computes it.
 - ATTACH needs a file system, so in the playground (WebAssembly) only
   `ATTACH ':memory:'` works.
+- Text is held as Rust strings: invalid UTF-8 (for example a blob cast to
+  text) becomes U+FFFD, and text after an embedded NUL is kept where
+  SQLite's C-string functions stop at it.
+- `AND` / `OR` stop early once the answer is known; SQLite evaluates both
+  sides, so an error on the right side (a bad `ESCAPE`, say) can surface
+  in sqlite3 and not here.
+- Differential fuzzing (scratch generators, not in the repo): joins,
+  aggregates and windows over 4,500 queries, 1,100 write workloads and
+  ~12,000 scalar expressions; the only remaining differences are the
+  ones listed here and tie order.
 
 ## Done and verified
 

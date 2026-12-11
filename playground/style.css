@@ -86,7 +86,10 @@ main { flex: 1; min-height: 0; }
   overflow: auto;
   background: var(--panel);
 }
-#sidebar h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 1.25rem 0 0.5rem; }
+#sidebar h2 { display: inline; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0; }
+#schema-box { margin-top: 1.25rem; }
+#schema-box > summary { cursor: pointer; margin-bottom: 0.4rem; }
+.schema-hint { margin: 0 0 0.5rem; font-size: 0.78rem; }
 
 .db-picker label, .editor-bar label { font-size: 0.85rem; color: var(--muted); }
 select, button { font: inherit; }
@@ -101,7 +104,14 @@ select {
 .muted { color: var(--muted); font-size: 0.85rem; }
 
 .schema details { margin: 0.15rem 0; }
-.schema summary { cursor: pointer; font-family: var(--mono); font-size: 0.85rem; }
+.schema .obj { display: flex; align-items: center; gap: 0.25rem; }
+.schema .obj details { flex: 1; min-width: 0; }
+.schema summary { cursor: pointer; font-family: var(--mono); font-size: 0.85rem; overflow-wrap: anywhere; }
+.schema .peek {
+  border: 0; background: none; color: var(--accent); cursor: pointer;
+  padding: 0.1rem 0.3rem; border-radius: 4px; font-size: 0.7rem; align-self: flex-start;
+}
+.schema .peek:hover { background: var(--code-bg); }
 .schema summary .kind { color: var(--muted); font-family: inherit; font-size: 0.75rem; margin-left: 0.35rem; }
 .schema ul { list-style: none; margin: 0.2rem 0 0.4rem 0.9rem; padding: 0; font-family: var(--mono); font-size: 0.8rem; }
 .schema li span { color: var(--muted); }
@@ -123,7 +133,11 @@ button.primary {
   cursor: pointer;
   font-weight: 600;
 }
+button.primary:hover { filter: brightness(1.08); }
 button.primary:disabled { opacity: 0.6; cursor: progress; }
+button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 
 textarea#sql {
   width: 100%;
@@ -142,6 +156,7 @@ textarea#sql:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 .status { font-size: 0.85rem; }
 .error {
+  border-left: 3px solid var(--error-text);
   background: var(--error-bg);
   color: var(--error-text);
   padding: 0.6rem 0.8rem;
@@ -153,6 +168,11 @@ textarea#sql:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 .result { margin-bottom: 1.25rem; }
 .result-head { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; margin-bottom: 0.4rem; }
+.result-head .copy {
+  margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+  border-radius: 5px; padding: 0.1rem 0.55rem; font-size: 0.78rem; cursor: pointer;
+}
+.result-head .copy:hover { color: var(--text); }
 .result-head code { font-size: 0.8rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60ch; }
 
 .plan {
@@ -170,7 +190,8 @@ textarea#sql:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 table.grid { border-collapse: collapse; font-size: 0.85rem; min-width: 100%; }
 table.grid th, table.grid td { padding: 0.3rem 0.65rem; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; max-width: 32rem; overflow: hidden; text-overflow: ellipsis; }
 table.grid th { position: sticky; top: 0; background: var(--panel); font-weight: 600; }
-table.grid td.i, table.grid td.r { text-align: right; font-variant-numeric: tabular-nums; }
+table.grid td.i, table.grid td.r, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
+table.grid tbody tr:hover td { background: var(--code-bg); }
 table.grid td.n { color: var(--muted); font-style: italic; }
 table.grid td.b { font-family: var(--mono); color: var(--muted); }
 table.grid tr:last-child td { border-bottom: 0; }
@@ -194,9 +215,19 @@ table.rates td.barcell { width: 30%; }
 table.rates tr.total td { font-weight: 600; }
 
 @media (max-width: 760px) {
+  html, body { height: auto; }
   .page.active { flex-direction: column; }
-  #sidebar { width: auto; border-right: 0; border-bottom: 1px solid var(--line); max-height: 14rem; }
+  #sidebar { width: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  #schema-box { margin-top: 0.75rem; }
+  #workspace { overflow: visible; padding: 0.9rem; }
+  .editor-bar { flex-wrap: wrap; }
+  .editor-bar select { flex: 1; min-width: 0; max-width: none; }
+  .editor-bar .spacer { display: none; }
   .hint { display: none; }
+  textarea#sql { height: 9rem; font-size: 16px; }
+  header { padding: 0.75rem 0.9rem 0; }
+  .result-head code { display: none; }
+  .table-wrap { max-height: 22rem; }
 }
 
 button.link {

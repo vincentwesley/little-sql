@@ -217,10 +217,43 @@ function renderPlan(lines) {
   return pre;
 }
 
+// A column whose values are all numbers (or NULL) is right-aligned,
+// heading included.
+function numericColumns(r) {
+  return r.columns.map((_, i) => {
+    let any = false;
+    for (const row of r.rows) {
+      const t = row[i][0];
+      if (t === "i" || t === "r") any = true;
+      else if (t !== "n") return false;
+    }
+    return any;
+  });
+}
+
+function csvOf(r) {
+  const q = (v) => (/[",\n\r]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
+  const lines = [r.columns.map(q).join(",")];
+  for (const row of r.rows) lines.push(row.map(([t, v]) => (t === "n" ? "" : q(v))).join(","));
+  return lines.join("\n") + "\n";
+}
+
+async function copyText(text, button) {
+  const label = button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+  } catch (_) {
+    button.textContent = "Copy failed";
+  }
+  setTimeout(() => { button.textContent = label; }, 1500);
+}
+
 function renderTable(r) {
   const table = el("table", { class: "grid" });
   const head = el("tr");
-  for (const c of r.columns) head.append(el("th", { text: c }));
+  const nums = numericColumns(r);
+  r.columns.forEach((c, i) => head.append(el("th", { text: c, scope: "col", class: nums[i] ? "num" : "" })));
   table.append(el("thead", {}, head));
   const body = el("tbody");
   for (const row of r.rows) {
@@ -243,10 +276,17 @@ function renderResult(r) {
   const reads = r.pageReads
     ? [el("span", { class: "muted", text: `${fmtInt(r.pageReads)} page${r.pageReads === 1 ? "" : "s"} read` })]
     : [];
+  const copy = [];
+  if (r.columns.length && r.rows.length && !r.explain) {
+    const b = el("button", { class: "copy", type: "button", text: "Copy CSV", title: "Copy these rows as CSV" });
+    b.addEventListener("click", () => copyText(csvOf(r), b));
+    copy.push(b);
+  }
   box.append(el("div", { class: "result-head" },
     el("strong", { text: what }),
     ...reads,
-    el("code", { text: r.sql.replace(/\s+/g, " ") })));
+    el("code", { text: r.sql.replace(/\s+/g, " "), title: r.sql }),
+    ...copy));
   if (r.plan.length) box.append(renderPlan(r.plan));
   if (r.columns.length && !r.explain) box.append(renderTable(r));
   return box;
@@ -255,6 +295,7 @@ function renderResult(r) {
 // ------------------------------------------------------------ running
 
 let busy = false;
+const SAVED = "littlesql.sql";
 
 async function run() {
   if (busy) return;
@@ -262,11 +303,14 @@ async function run() {
   if (!sql.trim()) return;
   busy = true;
   $("#run").disabled = true;
+  $("#run").textContent = "Running…";
   $("#status").textContent = "Running…";
   showError("");
+  try { localStorage.setItem(SAVED, sql); } catch (_) { /* private mode */ }
   const res = await call({ op: "exec", sql, maxSteps: 50_000_000 });
   busy = false;
   $("#run").disabled = false;
+  $("#run").textContent = "Run";
   const out = $("#results");
   out.replaceChildren();
   if (!res.ok) {
@@ -277,9 +321,12 @@ async function run() {
   const { report, millis } = res;
   for (const r of report.results) out.append(renderResult(r));
   const n = report.results.length;
-  $("#status").textContent = `${n} statement${n === 1 ? "" : "s"} in ${millis < 10 ? millis.toFixed(1) : Math.round(millis)} ms`;
+  const time = `${millis < 10 ? millis.toFixed(1) : Math.round(millis)} ms`;
+  $("#status").textContent = report.error
+    ? (n ? `${n} statement${n === 1 ? "" : "s"} ran, then:` : "")
+    : `${n} statement${n === 1 ? "" : "s"} in ${time}`;
   if (report.error) showError(report.error);
-  if (report.results.some((r) => r.changes)) refreshSchema();
+  if (report.results.some((r) => r.changes || /^\s*(create|drop|alter)\b/i.test(r.sql))) refreshSchema();
 }
 
 // ------------------------------------------------------------ databases
@@ -305,6 +352,11 @@ async function refreshSchema() {
   if (!rows.length) box.append(el("p", { class: "muted", text: "No tables yet." }));
   for (const [type, name] of rows.filter((r) => r[0] !== "index")) {
     const det = el("details", {}, el("summary", {}, name, el("span", { class: "kind", text: type })));
+    const peek = el("button", { class: "peek", type: "button", text: "▶", title: `Query ${name}`, "aria-label": `Query ${name}` });
+    peek.addEventListener("click", () => {
+      $("#sql").value = `SELECT * FROM "${name.replaceAll('"', '""')}" LIMIT 100;`;
+      run();
+    });
     const ul = el("ul");
     try {
       const [info] = await exec(`PRAGMA table_info("${name.replaceAll('"', '""')}")`);
@@ -317,7 +369,7 @@ async function refreshSchema() {
       ul.append(el("li", { class: "ix", text: `index ${ix}` }));
     }
     det.append(ul);
-    box.append(det);
+    box.append(el("div", { class: "obj" }, det, peek));
   }
 }
 
@@ -393,12 +445,35 @@ $("#sql").addEventListener("keydown", (ev) => {
 
 // ------------------------------------------------------------ pages
 
-for (const tab of document.querySelectorAll(".tab")) {
+const tabs = [...document.querySelectorAll(".tab")];
+function showPage(name, focus = false) {
+  const tab = tabs.find((t) => t.dataset.page === name) || tabs[0];
+  for (const t of tabs) {
+    const on = t === tab;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+  }
+  for (const p of document.querySelectorAll(".page")) p.classList.toggle("active", p.id === `page-${tab.dataset.page}`);
+  if (focus) tab.focus();
+}
+for (const tab of tabs) {
   tab.addEventListener("click", () => {
-    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
-    for (const p of document.querySelectorAll(".page")) p.classList.toggle("active", p.id === `page-${tab.dataset.page}`);
+    showPage(tab.dataset.page);
+    history.replaceState(null, "", tab.dataset.page === "query" ? location.pathname : `#${tab.dataset.page}`);
+  });
+  // Arrow keys move between tabs, as in other tab lists.
+  tab.addEventListener("keydown", (ev) => {
+    const i = tabs.indexOf(tab);
+    const j = ev.key === "ArrowRight" ? i + 1 : ev.key === "ArrowLeft" ? i - 1 : null;
+    if (j === null) return;
+    ev.preventDefault();
+    const next = tabs[(j + tabs.length) % tabs.length];
+    next.click();
+    next.focus();
   });
 }
+showPage(location.hash.slice(1));
 
 // ------------------------------------------------------------ test report
 
@@ -453,6 +528,9 @@ async function loadTests() {
 
 // ------------------------------------------------------------ start
 
-$("#sql").value = EXAMPLES[0].sql;
+let saved = null;
+try { saved = localStorage.getItem(SAVED); } catch (_) { /* private mode */ }
+$("#sql").value = saved || EXAMPLES[0].sql;
+if (matchMedia("(max-width: 760px)").matches) $("#schema-box").open = false;
 loadTests();
 openDemo().then(() => run());
