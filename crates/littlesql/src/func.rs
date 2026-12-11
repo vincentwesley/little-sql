@@ -807,7 +807,9 @@ fn f_soundex(a: &[Value]) -> Result<Value> {
         i += 1;
     }
     out.resize(4, b'0');
-    Ok(Value::text(&String::from_utf8_lossy(&out)))
+    Ok(Value::text(
+        out.iter().map(|&c| char::from(c)).collect::<String>(),
+    ))
 }
 
 fn f_glob(a: &[Value]) -> Result<Value> {
