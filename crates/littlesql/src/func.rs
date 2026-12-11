@@ -53,6 +53,7 @@ pub fn lookup_scalar(name: &str, nargs: usize) -> Result<Option<ScalarFn>> {
         ("sign", 1, 1, f_sign),
         ("likely", 1, 1, f_first),
         ("unlikely", 1, 1, f_first),
+        ("soundex", 1, 1, f_soundex),
         ("likelihood", 2, 2, f_first),
         ("concat", 1, N, f_concat),
         ("concat_ws", 2, N, f_concat_ws),
@@ -115,6 +116,7 @@ pub fn lookup_scalar(name: &str, nargs: usize) -> Result<Option<ScalarFn>> {
         ),
         ("julianday", 0, N, crate::datetime::f_julianday),
         ("unixepoch", 0, N, crate::datetime::f_unixepoch),
+        ("timediff", 2, 2, crate::datetime::f_timediff),
         ("strftime", 1, N, crate::datetime::f_strftime),
         ("current_date", 0, 0, crate::datetime::f_date),
         ("current_time", 0, 0, crate::datetime::f_time),
@@ -217,6 +219,10 @@ fn f_substr(a: &[Value]) -> Result<Value> {
     if a[0].is_null() || a[1].is_null() || a.get(2).is_some_and(|v| v.is_null()) {
         return Ok(Value::Null);
     }
+    // An empty blob has no data pointer in SQLite: the result is NULL.
+    if matches!(&a[0], Value::Blob(b) if b.is_empty()) {
+        return Ok(Value::Null);
+    }
     let blob = matches!(a[0], Value::Blob(_));
     let chars: Vec<char> = if blob {
         Vec::new()
@@ -225,8 +231,10 @@ fn f_substr(a: &[Value]) -> Result<Value> {
     };
     let bytes: &[u8] = if let Value::Blob(b) = &a[0] { b } else { &[] };
     let len = if blob { bytes.len() } else { chars.len() } as i64;
-    let mut p1 = a[1].to_int();
-    let mut p2 = a.get(2).map_or(i64::MAX / 2, |v| v.to_int());
+    // SQLite reads both as 32-bit ints; the length defaults to its
+    // SQLITE_LIMIT_LENGTH.
+    let mut p1 = a[1].to_int() as i32 as i64;
+    let mut p2 = a.get(2).map_or(1_000_000_000, |v| v.to_int() as i32 as i64);
     let neg_p2 = p2 < 0;
     if neg_p2 {
         p2 = p2.saturating_neg();
@@ -325,7 +333,8 @@ fn f_round(a: &[Value]) -> Result<Value> {
     }
     let n = match a.get(1) {
         Some(Value::Null) => return Ok(Value::Null),
-        Some(v) => v.to_int().clamp(0, 30) as usize,
+        // A 32-bit int in SQLite.
+        Some(v) => (v.to_int() as i32).clamp(0, 30) as usize,
         None => 0,
     };
     let r = a[0].to_real();
@@ -575,13 +584,39 @@ fn f_quote(a: &[Value]) -> Result<Value> {
     Ok(Value::text(match &a[0] {
         Value::Null => "NULL".to_string(),
         Value::Int(i) => i.to_string(),
-        Value::Real(r) => fmt_real(*r),
+        Value::Real(r) => quote_real(*r),
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
         Value::Blob(b) => format!(
             "X'{}'",
             b.iter().map(|b| format!("{b:02X}")).collect::<String>()
         ),
     }))
+}
+
+/// A real as `quote()` writes it: `%!.15g` when that reads back as the
+/// same number, else `%!.20e` (all the digits SQLite decodes).
+fn quote_real(r: f64) -> String {
+    let short = fmt_real(r);
+    if !r.is_finite() || r == 0.0 || crate::fp::atof(&short) == r {
+        return short;
+    }
+    let (mut d, exp) = crate::fp::decode(r.abs());
+    while d.len() > 2 && *d.last().unwrap() == 0 {
+        d.pop();
+    }
+    let mut out = String::new();
+    if r < 0.0 {
+        out.push('-');
+    }
+    out.push(char::from(b'0' + d[0]));
+    out.push('.');
+    d[1..].iter().for_each(|x| out.push(char::from(b'0' + x)));
+    out.push_str(&format!(
+        "e{}{:02}",
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    ));
+    out
 }
 
 fn extreme(a: &[Value], want: Ordering) -> Result<Value> {
@@ -681,14 +716,22 @@ fn f_raise(a: &[Value]) -> Result<Value> {
 }
 
 fn f_zeroblob(a: &[Value]) -> Result<Value> {
-    let n = a[0].to_int().clamp(0, 1_000_000_000) as usize;
-    Ok(Value::blob(vec![0u8; n]))
+    let n = a[0].to_int().max(0);
+    if n > 1_000_000_000 {
+        return Err(Error::Runtime("string or blob too big".into()));
+    }
+    Ok(Value::blob(vec![0u8; n as usize]))
 }
 
 fn f_char(a: &[Value]) -> Result<Value> {
     Ok(Value::text(
         a.iter()
-            .map(|v| char::from_u32(v.to_int() as u32).unwrap_or('\u{fffd}'))
+            .map(|v| {
+                u32::try_from(v.to_int())
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\u{fffd}')
+            })
             .collect::<String>(),
     ))
 }
@@ -715,17 +758,56 @@ fn f_like(a: &[Value]) -> Result<Value> {
     if like_blob(&a[0], &a[1]) {
         return Ok(Value::Int(0));
     }
-    if a[0].is_null() || a[1].is_null() {
-        return Ok(Value::Null);
-    }
+    // SQLite checks the escape before looking for NULLs.
     let esc = match a.get(2) {
         Some(Value::Null) => return Ok(Value::Null),
         Some(v) => escape_char(v)?,
         None => None,
     };
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(Value::Null);
+    }
     Ok(Value::Int(
         like(&text_arg(&a[0]), &text_arg(&a[1]), esc) as i64
     ))
+}
+
+/// SQLite's `soundex()`: a letter and three digits, `?000` without letters.
+fn f_soundex(a: &[Value]) -> Result<Value> {
+    const CODE: &[u8; 26] = b"01230120022455012623010202";
+    let text = if a[0].is_null() {
+        String::new()
+    } else {
+        text_arg(&a[0])
+    };
+    let b = text.as_bytes();
+    let code = |c: u8| {
+        let c = (c & 0x7f).to_ascii_uppercase();
+        if c.is_ascii_uppercase() {
+            CODE[(c - b'A') as usize] - b'0'
+        } else {
+            0
+        }
+    };
+    let Some(mut i) = b.iter().position(|c| c.is_ascii_alphabetic()) else {
+        return Ok(Value::text("?000"));
+    };
+    let mut out = vec![b[i].to_ascii_uppercase()];
+    let mut prev = code(b[i]);
+    while out.len() < 4 && i < b.len() {
+        let c = code(b[i]);
+        if c > 0 {
+            if c != prev {
+                prev = c;
+                out.push(b'0' + c);
+            }
+        } else {
+            prev = 0;
+        }
+        i += 1;
+    }
+    out.resize(4, b'0');
+    Ok(Value::text(&String::from_utf8_lossy(&out)))
 }
 
 fn f_glob(a: &[Value]) -> Result<Value> {
@@ -763,10 +845,12 @@ fn f_concat_ws(a: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let sep = text_arg(&a[0]);
+    // SQLite leaves out empty strings as well as NULLs.
     let parts: Vec<String> = a[1..]
         .iter()
         .filter(|v| !v.is_null())
         .map(|v| v.to_text())
+        .filter(|t| !t.is_empty())
         .collect();
     Ok(Value::text(parts.join(&sep)))
 }
@@ -779,11 +863,40 @@ fn f_version(_: &[Value]) -> Result<Value> {
 }
 
 fn math1(a: &[Value], f: fn(f64) -> f64) -> Result<Value> {
-    Ok(match a[0].clone().apply_numeric_for_compare() {
-        Value::Int(i) => finite(f(i as f64)),
-        Value::Real(r) => finite(f(r)),
-        _ => Value::Null,
+    Ok(match num_arg(&a[0]) {
+        Some(x) => finite(f(x)),
+        None => Value::Null,
     })
+}
+
+/// A math function's argument: a number, or text that reads as one
+/// (SQLite's sqlite3_value_numeric_type); anything else gives NULL.
+fn num_arg(v: &Value) -> Option<f64> {
+    match numeric_type(v) {
+        Value::Int(i) => Some(i as f64),
+        Value::Real(r) => Some(r),
+        _ => None,
+    }
+}
+
+/// SQLite's sqlite3_value_numeric_type(): text that reads wholly as a
+/// number becomes an integer when written as one, else a real.
+fn numeric_type(v: &Value) -> Value {
+    match v {
+        Value::Text(s) => match v.clone().apply_numeric_for_compare() {
+            Value::Int(i) => {
+                let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
+                let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+                if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
+                    Value::Int(i)
+                } else {
+                    Value::Real(i as f64)
+                }
+            }
+            other => other,
+        },
+        other => other.clone(),
+    }
 }
 
 fn finite(r: f64) -> Value {
@@ -795,7 +908,7 @@ fn finite(r: f64) -> Value {
 }
 
 fn int_preserving(a: &[Value], f: fn(f64) -> f64) -> Result<Value> {
-    Ok(match a[0].clone().apply_numeric_for_compare() {
+    Ok(match numeric_type(&a[0]) {
         Value::Int(i) => Value::Int(i),
         Value::Real(r) => Value::Real(f(r)),
         _ => Value::Null,
@@ -838,28 +951,32 @@ fn f_log(a: &[Value]) -> Result<Value> {
     if a.len() == 1 {
         return f_log10(a);
     }
-    if a.iter().any(|v| v.is_null()) {
+    // As in SQLite: only the base must be numeric; X is read as a number
+    // from its prefix, and a base of 1 or less gives NULL.
+    let Some(b) = num_arg(&a[0]) else {
+        return Ok(Value::Null);
+    };
+    if a[1].is_null() || b <= 0.0 || b.ln() <= 0.0 {
         return Ok(Value::Null);
     }
-    let (b, x) = (a[0].to_real(), a[1].to_real());
-    if b <= 0.0 || x <= 0.0 {
+    let x = a[1].to_real();
+    if x <= 0.0 {
         return Ok(Value::Null);
     }
     Ok(finite(x.ln() / b.ln()))
 }
 
 fn f_pow(a: &[Value]) -> Result<Value> {
-    if a.iter().any(|v| v.is_null()) {
+    let (Some(x), Some(y)) = (num_arg(&a[0]), num_arg(&a[1])) else {
         return Ok(Value::Null);
-    }
-    Ok(finite(a[0].to_real().powf(a[1].to_real())))
+    };
+    Ok(finite(x.powf(y)))
 }
 
 fn f_mod(a: &[Value]) -> Result<Value> {
-    if a.iter().any(|v| v.is_null()) {
+    let (Some(x), Some(y)) = (num_arg(&a[0]), num_arg(&a[1])) else {
         return Ok(Value::Null);
-    }
-    let (x, y) = (a[0].to_real(), a[1].to_real());
+    };
     if y == 0.0 {
         return Ok(Value::Null);
     }
@@ -895,10 +1012,10 @@ fn f_atan(a: &[Value]) -> Result<Value> {
 }
 
 fn f_atan2(a: &[Value]) -> Result<Value> {
-    if a.iter().any(|v| v.is_null()) {
+    let (Some(y), Some(x)) = (num_arg(&a[0]), num_arg(&a[1])) else {
         return Ok(Value::Null);
-    }
-    Ok(finite(a[0].to_real().atan2(a[1].to_real())))
+    };
+    Ok(finite(y.atan2(x)))
 }
 
 fn f_degrees(a: &[Value]) -> Result<Value> {
@@ -920,13 +1037,22 @@ fn f_printf(a: &[Value]) -> Result<Value> {
     let mut arg = 1;
     let mut i = 0;
     let null = Value::Null;
+    // SQLite returns NULL when it never wrote anything: no text and no
+    // finished conversion (an empty format, or one that stops at once).
+    let mut wrote = false;
     while i < fmt.len() {
         if fmt[i] != '%' {
             out.push(fmt[i]);
+            wrote = true;
             i += 1;
             continue;
         }
         i += 1;
+        if i == fmt.len() {
+            out.push('%');
+            wrote = true;
+            break;
+        }
         let (mut left, mut zero, mut plus, mut space) = (false, false, false, false);
         let (mut alt, mut bang) = (false, false);
         while i < fmt.len() && "-0+ #,!".contains(fmt[i]) {
@@ -979,6 +1105,7 @@ fn f_printf(a: &[Value]) -> Result<Value> {
         i += 1;
         if conv == '%' {
             out.push('%');
+            wrote = true;
             continue;
         }
         let v = a.get(arg).unwrap_or(&null);
@@ -1004,9 +1131,21 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                 let body = fmt_float(r.abs(), conv, prec.unwrap_or(6), bang, alt);
                 format!("{}{}", sign(r < 0.0), body)
             }
-            'x' => format!("{:x}", v.to_int()),
-            'X' => format!("{:X}", v.to_int()),
-            'o' => format!("{:o}", v.to_int()),
+            'x' | 'X' | 'o' => {
+                let n = v.to_int();
+                let digits = match conv {
+                    'x' => format!("{n:x}"),
+                    'X' => format!("{n:X}"),
+                    _ => format!("{n:o}"),
+                };
+                let prefix = match conv {
+                    _ if !alt || n == 0 => "",
+                    'x' => "0x",
+                    'X' => "0X",
+                    _ => "0",
+                };
+                format!("{prefix}{digits}")
+            }
             // SQLite repeats the character `precision` times.
             'c' => text_arg(v)
                 .chars()
@@ -1028,7 +1167,8 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                     format!("'{}'", text_arg(v).replace('\'', "''"))
                 }
             }
-            other => format!("%{other}"),
+            // SQLite stops at a conversion it does not know.
+            _ => break,
         };
         let pad = width.saturating_sub(body.chars().count());
         if left {
@@ -1046,6 +1186,10 @@ fn f_printf(a: &[Value]) -> Result<Value> {
             out.push_str(&" ".repeat(pad));
             out.push_str(&body);
         }
+        wrote = true;
+    }
+    if !wrote {
+        return Ok(Value::Null);
     }
     Ok(Value::text(out))
 }
@@ -1073,8 +1217,9 @@ fn like_at(p: &[char], s: &[char], esc: Option<char>) -> bool {
     let (mut pi, mut si) = (0, 0);
     while pi < p.len() {
         let c = p[pi];
-        if Some(c) == esc && pi + 1 < p.len() {
-            if si >= s.len() || s[si] != p[pi + 1] {
+        if Some(c) == esc {
+            // An escape with nothing after it matches nothing.
+            if pi + 1 >= p.len() || si >= s.len() || s[si] != p[pi + 1] {
                 return false;
             }
             pi += 2;

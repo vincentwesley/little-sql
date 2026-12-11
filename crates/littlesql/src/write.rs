@@ -2810,7 +2810,9 @@ fn apply_update(
     }
     // The row may have been removed by an earlier REPLACE.
     let still_there = if table.without_rowid {
-        true
+        let pk = table.pk_index.clone().unwrap();
+        let key: Vec<Value> = pk.cols.iter().map(|c| old[c.col].clone()).collect();
+        ins.find_entry(&pk, &key)?.is_some()
     } else {
         ins.row_at(rowid)?.is_some()
     };

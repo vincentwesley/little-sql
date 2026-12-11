@@ -2581,6 +2581,16 @@ impl<'a> Binder<'a> {
                 "RAISE() may only be used within a trigger-program".into(),
             ));
         }
+        // SQLite wants a floating-point literal from 0.0 to 1.0 here.
+        if name == "likelihood" && args.len() == 2 {
+            let ok =
+                matches!(&args[1], ast::Expr::Literal(Value::Real(r)) if (0.0..=1.0).contains(r));
+            if !ok {
+                return Err(Error::Sql(
+                    "second argument to likelihood() must be a constant between 0.0 and 1.0".into(),
+                ));
+            }
+        }
         // A JSON value handed straight from one JSON function to a JSON
         // builder nests as JSON (SQLite's JSON "subtype").
         let wrapped: Vec<ast::Expr>;

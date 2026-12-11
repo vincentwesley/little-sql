@@ -261,6 +261,12 @@ fn apply_modifier(m: &mut Moment, raw_numeric: Option<f64>, text: &str) -> Optio
             return Some(());
         }
     }
+    // An unsigned "HH:MM[:SS]" adds that much time too.
+    let b = t.as_bytes();
+    if b.len() >= 5 && b[0].is_ascii_digit() && b[2] == b':' {
+        m.jd += parse_time(b)?;
+        return Some(());
+    }
     // "+N unit" / "-N unit"
     let (num, unit) = t.split_once(' ')?;
     let n: f64 = num.strip_prefix('+').unwrap_or(num).parse().ok()?;
@@ -362,6 +368,93 @@ pub fn f_unixepoch(a: &[Value]) -> Result<Value> {
             Value::Int((m.jd - UNIX_EPOCH_JD_MS).div_euclid(1000))
         }
     }))
+}
+
+/// `timediff(A, B)`: the time from B to A as `±YYYY-MM-DD HH:MM:SS.SSS`,
+/// counting whole years and months first, as SQLite does.
+pub fn f_timediff(a: &[Value]) -> Result<Value> {
+    let (Some(m1), Some(m2)) = (moment(&a[..1]), moment(&a[1..2])) else {
+        return Ok(Value::Null);
+    };
+    let (j1, mut j2) = (m1.jd, m2.jd);
+    let (y1, mo1, _) = jd_ms_to_ymd(j1);
+    let (mut y2, mut mo2, d2) = jd_ms_to_ymd(j2);
+    let t2 = ms_of_day(j2);
+    let at = |y: i64, m: i64| ymd_to_jd_ms(y, m, d2) + t2;
+    let (sign, mut y, mut mo);
+    let diff;
+    if j1 >= j2 {
+        sign = '+';
+        y = y1 - y2;
+        if y != 0 {
+            y2 = y1;
+            j2 = at(y2, mo2);
+        }
+        mo = mo1 - mo2;
+        if mo < 0 {
+            y -= 1;
+            mo += 12;
+        }
+        if mo != 0 {
+            mo2 = mo1;
+            j2 = at(y2, mo2);
+        }
+        while j1 < j2 {
+            mo -= 1;
+            if mo < 0 {
+                mo = 11;
+                y -= 1;
+            }
+            mo2 -= 1;
+            if mo2 < 1 {
+                mo2 = 12;
+                y2 -= 1;
+            }
+            j2 = at(y2, mo2);
+        }
+        diff = j1 - j2;
+    } else {
+        sign = '-';
+        y = y2 - y1;
+        if y != 0 {
+            y2 = y1;
+            j2 = at(y2, mo2);
+        }
+        mo = mo2 - mo1;
+        if mo < 0 {
+            y -= 1;
+            mo += 12;
+        }
+        if mo != 0 {
+            mo2 = mo1;
+            j2 = at(y2, mo2);
+        }
+        while j1 > j2 {
+            mo -= 1;
+            if mo < 0 {
+                mo = 11;
+                y -= 1;
+            }
+            mo2 += 1;
+            if mo2 > 12 {
+                mo2 = 1;
+                y2 += 1;
+            }
+            j2 = at(y2, mo2);
+        }
+        diff = j2 - j1;
+    }
+    // The difference as a date counted from 0000-01-01 00:00.
+    let d = diff + 148_699_540_800_000;
+    let (_, _, day) = jd_ms_to_ymd(d);
+    let ms = ms_of_day(d);
+    Ok(Value::text(format!(
+        "{sign}{y:04}-{mo:02}-{:02} {:02}:{:02}:{:06.3}",
+        day - 1,
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        (ms % 60_000) as f64 / 1000.0
+    )))
 }
 
 pub fn f_strftime(a: &[Value]) -> Result<Value> {

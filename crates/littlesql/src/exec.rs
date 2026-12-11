@@ -155,7 +155,9 @@ pub fn arith(op: BinaryOp, a: &Value, b: &Value) -> Value {
     };
     match (op, &x, &y) {
         (BinaryOp::Rem, _, _) => {
-            let (i, j) = (x.to_int(), y.to_int());
+            // SQLite takes each operand's integer value as given: text
+            // such as '1e3' counts as its integer prefix, 1.
+            let (i, j) = (a.to_int(), b.to_int());
             if j == 0 {
                 return Value::Null;
             }
@@ -2360,6 +2362,29 @@ impl<'a> Exec<'a> {
             Expr::Cast(a, aff) => cast(self.eval(a)?, *aff),
             Expr::Gen { cur, .. } if self.rows[*cur].is_empty() => Value::Null,
             Expr::Gen { e, aff, .. } => self.eval(e)?.apply_affinity(*aff),
+            // These evaluate only the arguments they need, as in SQLite.
+            Expr::Func { name, args, .. } if matches!(*name, "coalesce" | "ifnull") => {
+                let mut out = Value::Null;
+                for a in args {
+                    out = self.eval(a)?;
+                    if !out.is_null() {
+                        break;
+                    }
+                }
+                out
+            }
+            Expr::Func {
+                name: "iif", args, ..
+            } => {
+                if self.eval(&args[0])?.truth() == Some(true) {
+                    self.eval(&args[1])?
+                } else {
+                    match args.get(2) {
+                        Some(a) => self.eval(a)?,
+                        None => Value::Null,
+                    }
+                }
+            }
             Expr::Func { f, args, .. } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {

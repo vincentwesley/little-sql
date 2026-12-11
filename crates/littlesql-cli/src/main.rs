@@ -162,6 +162,7 @@ impl Shell {
             // SQLITE_MISMATCH: a rowid that is not an integer.
             E::Constraint(m) if m == "datatype mismatch" => " (20)",
             E::Constraint(_) | E::Raise(..) => " (19)",
+            E::Runtime(m) if m == "string or blob too big" => " (18)",
             E::Corrupt(_) => " (11)",
             E::Io(_) => " (10)",
             _ => "",
