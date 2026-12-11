@@ -1,0 +1,23 @@
+-- Scalar-function edge cases found by differential fuzzing against sqlite3.
+SELECT quote(printf('%j')), quote(printf('')), quote(printf('%', 1)), quote(printf('a%')), quote(printf('%s', '')), quote(printf('%5'));
+SELECT printf('%#x|%#o|%#X|%#d', 255, 8, 255, 5), printf('%#x|%#o', 0, 0), printf('ab%Ycd');
+SELECT quote(trunc('1e3')), quote(ceil('12')), quote(ceil('12.0')), quote(sign('1e3')), quote(sqrt(' 4 ')), quote(round('2.5'));
+SELECT quote(pow('abc', 2)), quote(pow(' 12 ', 1)), quote(ceil('12abc')), quote(ceil(x'31')), quote(mod(7, '2'));
+SELECT quote(log(0.5, 8)), quote(log(1, 8)), quote(log(2, '8abc')), quote(log(2, 'abc')), quote(log('abc', 8)), quote(log(7, '+1 day'));
+SELECT round(2.5, 4294967296), round(2.25, 4294967297), round(1.23456, 2.9), round(2460000.5, 1e300);
+SELECT quote(ln(1000)), quote(1.0 / 3), quote(0.1), quote(1e300 * 1.7), quote(-1.0 / 7);
+SELECT substr('abcdef', 4294967298), substr('abcdef', 2, 4294967298), substr('abcdef', 2147483648), substr('abcdef', -9223372036854775808), quote(substr(x'', 1));
+SELECT soundex('Robert'), soundex('Tymczak'), soundex(''), soundex(NULL), soundex('Pfister'), soundex('Ashcraft'), soundex('123'), soundex('a1b');
+SELECT timediff('2024-03-01', '2024-02-28'), timediff('2023-01-01 10:00', '2024-02-29 12:30:15.5'), timediff('x', '2024-01-01');
+SELECT timediff('2024-03-31', '2024-02-29'), timediff('2024-01-31', '2023-02-28 23:00'), timediff(2460000.5, '2000-01-01');
+SELECT datetime('2000-01-01', '12:30'), datetime('2000-01-01', '-12:30'), datetime('2000-01-01', '25:00');
+SELECT concat_ws(',', 'a', '', NULL, 'b', ''), quote(concat_ws(',', '', ''));
+SELECT 1 % '1e3', 7 % '2.5', '7.9' % 2.0, 10 % '3x', -7 % 2.0;
+SELECT like('0', '0', '0'), like('a0', 'a', '0'), like('%', 'x', '%');
+SELECT ifnull(1, like(NULL, 1, 'ab')), coalesce(1, abs(-9223372036854775808)), iif(1, 2, abs(-9223372036854775808));
+SELECT hex(char(-3, 65, 1114112));
+SELECT likelihood(1, 0.5), likelihood(2, 1e0);
+SELECT likelihood(1, 1);
+SELECT likelihood(1, '0.5');
+SELECT like(1, NULL, 0.5);
+SELECT zeroblob(1000000001);
