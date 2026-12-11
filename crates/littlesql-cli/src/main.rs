@@ -159,6 +159,8 @@ impl Shell {
         let prepare = matches!(e, E::Parse(_) | E::Sql(_) | E::Unsupported(_));
         // sqlite3 adds the result code when it is not plain SQLITE_ERROR.
         let code = match e {
+            // SQLITE_MISMATCH: a rowid that is not an integer.
+            E::Constraint(m) if m == "datatype mismatch" => " (20)",
             E::Constraint(_) | E::Raise(..) => " (19)",
             E::Corrupt(_) => " (11)",
             E::Io(_) => " (10)",

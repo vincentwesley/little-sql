@@ -303,7 +303,7 @@ fn pk_columns(t: &Table) -> Vec<usize> {
         .map(|(i, _)| i)
         .collect();
     for tc in &ct.constraints {
-        if let TableConstraint::PrimaryKey(cols) = tc {
+        if let TableConstraint::PrimaryKey(cols, _) = tc {
             out.extend(
                 cols.iter()
                     .filter_map(|c| c.name.as_ref().and_then(|n| t.column_index(n))),

@@ -210,6 +210,8 @@ fn is_rowid_name(name: &str) -> bool {
 #[derive(Clone, Default)]
 pub struct TriggerRow {
     pub columns: Vec<String>,
+    /// Each column's collation (NEW and OLD keep it, but no affinity).
+    pub colls: Vec<Collation>,
     pub new: Option<(i64, Vec<Value>)>,
     pub old: Option<(i64, Vec<Value>)>,
 }
@@ -294,6 +296,8 @@ pub struct RowContext {
     pub rowid: Option<i64>,
     /// Whether bare column names (no qualifier) also find it.
     pub bare: bool,
+    /// Each column's affinity and collation, which comparisons use.
+    pub types: Vec<(Affinity, Collation)>,
 }
 
 thread_local! {
@@ -330,7 +334,16 @@ fn context_value(table: Option<&str>, name: &str) -> Option<Expr> {
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(name))
             {
-                return Some(Expr::Lit(ctx.values[i].clone()));
+                let (aff, coll) = ctx
+                    .types
+                    .get(i)
+                    .copied()
+                    .unwrap_or((Affinity::Blob, Collation::Binary));
+                return Some(Expr::Typed {
+                    v: ctx.values[i].clone(),
+                    aff: Some(aff),
+                    coll,
+                });
             }
             if let (Some(id), true) = (ctx.rowid, is_rowid_name(name)) {
                 return Some(Expr::Lit(Value::Int(id)));
@@ -360,7 +373,13 @@ fn trigger_value(table: &str, name: &str) -> Option<Result<Expr>> {
             .iter()
             .position(|c| c.eq_ignore_ascii_case(name))
         {
-            Some(i) => vals[i].clone(),
+            Some(i) => {
+                return Some(Ok(Expr::Typed {
+                    v: vals[i].clone(),
+                    aff: None,
+                    coll: frame.colls.get(i).copied().unwrap_or(Collation::Binary),
+                }))
+            }
             None if is_rowid_name(name) => Value::Int(*rowid),
             None => return Some(Err(Error::Sql(format!("no such column: {table}.{name}")))),
         };
@@ -3863,7 +3882,11 @@ fn swap_key(conj: &Expr, key: &Expr, cursor: usize, col: usize) -> Option<Expr> 
 fn contains_agg(e: &Expr) -> bool {
     match e {
         Expr::Agg { .. } | Expr::Window(_) => true,
-        Expr::Lit(_) | Expr::Col { .. } | Expr::Subquery(_) | Expr::Exists(_) => false,
+        Expr::Lit(_)
+        | Expr::Typed { .. }
+        | Expr::Col { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists(_) => false,
         Expr::Unary(_, a)
         | Expr::IsNull(a, _)
         | Expr::Cast(a, _)

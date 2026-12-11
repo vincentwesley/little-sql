@@ -64,6 +64,9 @@ pub struct Database {
     pub(crate) schema: RefCell<Rc<Schema>>,
     /// True between BEGIN and COMMIT/ROLLBACK.
     pub(crate) explicit_txn: std::cell::Cell<bool>,
+    /// Set when a constraint failed under FAIL (1) or ROLLBACK (2), which
+    /// end a statement differently from ABORT.
+    pub(crate) conflict_end: std::cell::Cell<u8>,
     /// Open savepoints, outermost first, each with the state to return to.
     pub(crate) savepoints: RefCell<Vec<(String, Savepoints)>>,
     /// The transaction was started by SAVEPOINT (not BEGIN), so releasing
@@ -130,6 +133,7 @@ impl Database {
             pager,
             schema: RefCell::new(Rc::new(Schema::default())),
             explicit_txn: std::cell::Cell::new(false),
+            conflict_end: std::cell::Cell::new(0),
             savepoints: RefCell::new(Vec::new()),
             savepoint_txn: std::cell::Cell::new(false),
             files: RefCell::new(files),

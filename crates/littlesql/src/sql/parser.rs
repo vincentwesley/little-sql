@@ -769,11 +769,28 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn conflict_clause(&mut self) -> Result<()> {
-        if self.is_kw("ON") && self.is_kw_at(1, "CONFLICT") {
-            self.pos += 3;
+    /// `ON CONFLICT ROLLBACK | ABORT | FAIL | IGNORE | REPLACE` after a
+    /// constraint.
+    fn conflict_clause(&mut self) -> Result<Option<OnConflict>> {
+        if !(self.is_kw("ON") && self.is_kw_at(1, "CONFLICT")) {
+            return Ok(None);
         }
-        Ok(())
+        self.pos += 2;
+        Ok(Some(self.conflict_word()?))
+    }
+
+    fn conflict_word(&mut self) -> Result<OnConflict> {
+        match self.advance() {
+            Tok::Word(w) => match w.to_ascii_uppercase().as_str() {
+                "REPLACE" => Ok(OnConflict::Replace),
+                "IGNORE" => Ok(OnConflict::Ignore),
+                "ABORT" => Ok(OnConflict::Abort),
+                "FAIL" => Ok(OnConflict::Fail),
+                "ROLLBACK" => Ok(OnConflict::Rollback),
+                _ => Err(self.unexpected()),
+            },
+            _ => Err(self.unexpected()),
+        }
     }
 
     fn skip_references(&mut self) -> Result<()> {
@@ -868,14 +885,14 @@ impl<'a> Parser<'a> {
                     let cols = self.indexed_columns()?;
                     self.eat_kw("AUTOINCREMENT");
                     self.expect_op(")")?;
-                    self.conflict_clause()?;
-                    ct.constraints.push(TableConstraint::PrimaryKey(cols));
+                    let oc = self.conflict_clause()?;
+                    ct.constraints.push(TableConstraint::PrimaryKey(cols, oc));
                 } else if self.eat_kw("UNIQUE") {
                     self.expect_op("(")?;
                     let cols = self.indexed_columns()?;
                     self.expect_op(")")?;
-                    self.conflict_clause()?;
-                    ct.constraints.push(TableConstraint::Unique(cols));
+                    let oc = self.conflict_clause()?;
+                    ct.constraints.push(TableConstraint::Unique(cols, oc));
                 } else if self.eat_kw("CHECK") {
                     let check = self.check_body(cname)?;
                     self.conflict_clause()?;
@@ -936,6 +953,9 @@ impl<'a> Parser<'a> {
             default_text: None,
             collation: None,
             generated: None,
+            pk_conflict: None,
+            not_null_conflict: None,
+            unique_conflict: None,
             checks: Vec::new(),
         };
         loop {
@@ -951,17 +971,17 @@ impl<'a> Parser<'a> {
                 } else {
                     self.eat_kw("ASC");
                 }
-                self.conflict_clause()?;
+                col.pk_conflict = self.conflict_clause()?;
                 col.autoincrement = self.eat_kw("AUTOINCREMENT");
             } else if self.eat_kw("NOT") {
                 self.expect_kw("NULL")?;
                 col.not_null = true;
-                self.conflict_clause()?;
+                col.not_null_conflict = self.conflict_clause()?;
             } else if self.eat_kw("NULL") {
                 self.conflict_clause()?;
             } else if self.eat_kw("UNIQUE") {
                 col.unique = true;
-                self.conflict_clause()?;
+                col.unique_conflict = self.conflict_clause()?;
             } else if self.eat_kw("CHECK") {
                 let check = self.check_body(cname)?;
                 col.checks.push(check);
@@ -1008,17 +1028,9 @@ impl<'a> Parser<'a> {
 
     fn on_conflict(&mut self) -> Result<OnConflict> {
         if !self.eat_kw("OR") {
-            return Ok(OnConflict::Abort);
+            return Ok(OnConflict::Default);
         }
-        match self.advance() {
-            Tok::Word(w) => match w.to_ascii_uppercase().as_str() {
-                "REPLACE" => Ok(OnConflict::Replace),
-                "IGNORE" => Ok(OnConflict::Ignore),
-                "ABORT" | "FAIL" | "ROLLBACK" => Ok(OnConflict::Abort),
-                _ => Err(self.unexpected()),
-            },
-            _ => Err(self.unexpected()),
-        }
+        self.conflict_word()
     }
 
     fn insert(&mut self) -> Result<Stmt> {

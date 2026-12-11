@@ -24,7 +24,7 @@ use crate::sql::ast::{
     TableSource, TriggerEvent, TriggerTiming,
 };
 use crate::sql::lexer::{tokenize, Tok};
-use crate::value::{Affinity, Value};
+use crate::value::{Affinity, Collation, Value};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -60,7 +60,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
     match stmt {
         Stmt::Begin => {
             if db.explicit_txn.get() {
-                return Err(Error::Sql(
+                return Err(Error::Runtime(
                     "cannot start a transaction within a transaction".into(),
                 ));
             }
@@ -69,7 +69,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
         }
         Stmt::Commit => {
             if !db.explicit_txn.get() {
-                return Err(Error::Sql(
+                return Err(Error::Runtime(
                     "cannot commit - no transaction is active".into(),
                 ));
             }
@@ -81,7 +81,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
         }
         Stmt::Rollback => {
             if !db.explicit_txn.get() {
-                return Err(Error::Sql(
+                return Err(Error::Runtime(
                     "cannot rollback - no transaction is active".into(),
                 ));
             }
@@ -110,7 +110,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
                 .borrow()
                 .iter()
                 .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Error::Sql(format!("no such savepoint: {name}")))?;
+                .ok_or_else(|| Error::Runtime(format!("no such savepoint: {name}")))?;
             if matches!(stmt, Stmt::RollbackTo(_)) {
                 // Undo everything since the savepoint; it stays open.
                 let mut sps = db.savepoints.borrow_mut();
@@ -136,6 +136,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
     let target = statement_target(db, stmt)?;
     prepare_file(&target)?;
     let sp = savepoint_all(db);
+    db.conflict_end.set(0);
     let before = crate::func::counters();
     match db.with_target(target, || execute(db, stmt, text)) {
         Ok(rs) => {
@@ -155,16 +156,25 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
             Ok(rs)
         }
         Err(e) => {
-            match &e {
+            // A constraint under ON CONFLICT FAIL / ROLLBACK ends the
+            // statement as RAISE(FAIL) / RAISE(ROLLBACK) do.
+            let how = match (&e, db.conflict_end.get()) {
+                (Error::Constraint(_), 1) => Some(crate::error::RaiseKind::Fail),
+                (Error::Constraint(_), 2) => Some(crate::error::RaiseKind::Rollback),
+                (Error::Raise(k, _), _) => Some(*k),
+                _ => None,
+            };
+            db.conflict_end.set(0);
+            match how {
                 // RAISE(ROLLBACK): the whole transaction ends.
-                Error::Raise(crate::error::RaiseKind::Rollback, _) => {
+                Some(crate::error::RaiseKind::Rollback) => {
                     rollback_all(db);
                     db.explicit_txn.set(false);
                     db.savepoints.borrow_mut().clear();
                     db.savepoint_txn.set(false);
                 }
                 // RAISE(FAIL): what the statement already did stays.
-                Error::Raise(crate::error::RaiseKind::Fail, _) => {
+                Some(crate::error::RaiseKind::Fail) => {
                     if !db.explicit_txn.get() {
                         commit(db)?;
                     }
@@ -561,6 +571,9 @@ fn create_table(db: &Database, ct: &CreateTable, text: &str) -> Result<ResultSet
                     default_text: None,
                     collation: None,
                     generated: None,
+                    pk_conflict: None,
+                    not_null_conflict: None,
+                    unique_conflict: None,
                     checks: Vec::new(),
                 });
             }
@@ -589,8 +602,7 @@ fn create_table(db: &Database, ct: &CreateTable, text: &str) -> Result<ResultSet
     }
     let root = w.create_tree(ct.without_rowid)?;
     schema_insert(db, &w, "table", &ct.name, &ct.name, root, Some(&sql))?;
-    let keys = crate::schema::auto_index_keys(&ct, &table)?;
-    for n in 1..=keys.len() {
+    for n in crate::schema::auto_index_numbers(&ct, &table)? {
         let ix_root = w.create_tree(true)?;
         let name = format!("sqlite_autoindex_{}_{n}", ct.name);
         schema_insert(db, &w, "index", &name, &ct.name, ix_root, None)?;
@@ -612,7 +624,7 @@ fn create_table(db: &Database, ct: &CreateTable, text: &str) -> Result<ResultSet
     let mut changes = 0;
     if let Some(rows) = rows {
         let table = db.target_schema().table(&ct.name).cloned().unwrap();
-        let mut ins = Inserter::new(db, &table, OnConflict::Abort)?;
+        let mut ins = Inserter::new(db, &table, OnConflict::Default)?;
         for row in rows {
             ins.insert_row(row, None)?;
             changes += 1;
@@ -771,6 +783,7 @@ fn check_index_expr(db: &Database, table: &Table, e: &AExpr, what: &str) -> Resu
         values: vec![Value::Null; table.columns.len()],
         rowid: Some(0),
         bare: true,
+        types: col_types(table),
     };
     crate::bind::with_row_contexts(vec![ctx], || {
         db.run_select(&select_of(vec![result(e.clone())], Vec::new(), None), false)
@@ -1192,6 +1205,7 @@ fn trigger_row(
 ) -> crate::bind::TriggerRow {
     crate::bind::TriggerRow {
         columns: table.columns.iter().map(|c| c.name.clone()).collect(),
+        colls: table.columns.iter().map(|c| c.collation).collect(),
         new: new.map(|(r, v)| (r, v.to_vec())),
         old: old.map(|(r, v)| (r, v.to_vec())),
     }
@@ -1219,6 +1233,7 @@ fn fill_generated(
             values: row.to_vec(),
             rowid: None,
             bare: true,
+            types: col_types(table),
         };
         let rs = crate::bind::with_row_contexts(vec![ctx], || {
             db.run_select(
@@ -1352,16 +1367,71 @@ impl<'d> Inserter<'d> {
 
     /// The uniqueness constraints in checking order: those an upsert names
     /// first (as SQLite does), then the rest in their usual order.
+    /// How a constraint's conflict is resolved: the statement's `OR ...`
+    /// if it has one, else the constraint's own clause, else ABORT.
+    fn effective(&self, own: Option<OnConflict>) -> OnConflict {
+        match self.conflict {
+            OnConflict::Default => own.unwrap_or(OnConflict::Abort),
+            c => c,
+        }
+    }
+
+    /// The constraint's own ON CONFLICT clause.
+    fn con_conflict(&self, con: &Con) -> Option<OnConflict> {
+        match con {
+            Con::Rowid | Con::PrimaryKey => self.table.pk_conflict,
+            Con::Index(ix) => ix.on_conflict,
+        }
+    }
+
+    /// Note that a constraint failed under FAIL or ROLLBACK, which end the
+    /// statement differently from ABORT.
+    fn fail_with(&self, how: OnConflict, e: Error) -> Error {
+        match how {
+            OnConflict::Fail => self.db.conflict_end.set(1),
+            OnConflict::Rollback => self.db.conflict_end.set(2),
+            _ => {}
+        }
+        e
+    }
+
+    /// The uniqueness constraints in the order SQLite checks them: the
+    /// rowid, then the indexes newest first (as SQLite lists them; an
+    /// automatic index's number gives its age, and a WITHOUT ROWID primary
+    /// key takes its own), REPLACE ones after the others so that an error
+    /// comes before anything is replaced.
     fn constraints(&self) -> Vec<Con> {
         let mut all = Vec::new();
-        if self.table.without_rowid {
-            all.push(Con::PrimaryKey);
-        } else {
+        if !self.table.without_rowid {
             all.push(Con::Rowid);
         }
-        for ix in self.table.indexes.iter().filter(|i| i.unique) {
+        let unique = || self.table.indexes.iter().filter(|i| i.unique);
+        for ix in unique().filter(|i| i.sql.is_some()).rev() {
             all.push(Con::Index(ix.clone()));
         }
+        let number = |ix: &Index| {
+            ix.name
+                .rsplit('_')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let mut autos: Vec<(usize, Con)> = unique()
+            .filter(|i| i.sql.is_none())
+            .map(|i| (number(i), Con::Index(i.clone())))
+            .collect();
+        if self.table.without_rowid {
+            let taken: Vec<usize> = autos.iter().map(|(n, _)| *n).collect();
+            let pk = (1..).find(|n| !taken.contains(n)).unwrap();
+            autos.push((pk, Con::PrimaryKey));
+        }
+        autos.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        all.extend(autos.into_iter().map(|(_, c)| c));
+        let (replace, other): (Vec<Con>, Vec<Con>) = all
+            .into_iter()
+            .partition(|c| self.effective(self.con_conflict(c)) == OnConflict::Replace);
+        let mut all = other;
+        all.extend(replace);
         if self.upsert.is_empty() {
             return all;
         }
@@ -1446,10 +1516,10 @@ impl<'d> Inserter<'d> {
                     ast::UpsertAction::Update { .. } => Resolution::Upsert(i, other, old),
                 });
             }
-            match self.conflict {
+            match self.effective(self.con_conflict(&con)) {
                 OnConflict::Ignore => return Ok(Resolution::Skip),
                 OnConflict::Replace => self.delete_row(other, &old)?,
-                OnConflict::Abort => return Err(self.con_error(&con)),
+                how => return Err(self.fail_with(how, self.con_error(&con))),
             }
         }
         Ok(Resolution::Store)
@@ -1495,6 +1565,7 @@ impl<'d> Inserter<'d> {
             values: row.to_vec(),
             rowid: (!self.table.without_rowid).then_some(rowid),
             bare: true,
+            types: col_types(&self.table),
         };
         let rs = crate::bind::with_row_contexts(vec![ctx], || {
             self.db
@@ -1672,13 +1743,19 @@ impl<'d> Inserter<'d> {
 
     /// Apply column affinities and defaults' NOT NULL rules to a full row.
     /// Returns None when the row is to be skipped (OR IGNORE).
-    fn prepare(&self, mut row: Vec<Value>, given: Option<i64>) -> Result<Option<Vec<Value>>> {
+    fn prepare(&self, row: Vec<Value>, given: Option<i64>) -> Result<Option<Vec<Value>>> {
+        let row = self.shape(row, given)?;
+        self.check_row(row)
+    }
+
+    /// Apply column affinities and compute generated columns: the row as
+    /// BEFORE UPDATE triggers see it.
+    fn shape(&self, mut row: Vec<Value>, given: Option<i64>) -> Result<Vec<Value>> {
         for (i, c) in self.table.columns.iter().enumerate() {
             let v = std::mem::replace(&mut row[i], Value::Null);
             row[i] = v.apply_affinity(c.affinity);
         }
         if !self.table.gen_order.is_empty() {
-            // Generated columns see the rowid the row will get.
             if let Some(ipk) = self.table.ipk {
                 if row[ipk].is_null() {
                     row[ipk] = Value::Int(self.new_rowid(&row, given)?);
@@ -1686,6 +1763,12 @@ impl<'d> Inserter<'d> {
             }
             fill_generated(self.db, &self.table, &mut row, false)?;
         }
+        Ok(row)
+    }
+
+    /// STRICT types, NOT NULL and CHECK constraints, which SQLite tests
+    /// after the BEFORE triggers. None: skip the row (OR IGNORE).
+    fn check_row(&self, mut row: Vec<Value>) -> Result<Option<Vec<Value>>> {
         for (i, c) in self.table.columns.iter().enumerate() {
             if self.table.strict {
                 let decl = c.decl_type.to_ascii_uppercase();
@@ -1711,16 +1794,24 @@ impl<'d> Inserter<'d> {
         for (i, c) in self.table.columns.iter().enumerate() {
             let pk_not_null = self.table.without_rowid && self.table.pk.iter().any(|k| k.col == i);
             if (c.not_null || pk_not_null) && row[i].is_null() && self.table.ipk != Some(i) {
-                match self.conflict {
+                let own = if c.not_null {
+                    c.not_null_conflict
+                } else {
+                    self.table.pk_conflict
+                };
+                match self.effective(own) {
                     OnConflict::Ignore => return Ok(None),
                     OnConflict::Replace if c.default.is_some() => {
                         row[i] = default_value(self.db, c)?.apply_affinity(c.affinity);
                     }
-                    _ => {
-                        return Err(Error::Constraint(format!(
-                            "NOT NULL constraint failed: {}.{}",
-                            self.table.name, c.name
-                        )))
+                    how => {
+                        return Err(self.fail_with(
+                            how,
+                            Error::Constraint(format!(
+                                "NOT NULL constraint failed: {}.{}",
+                                self.table.name, c.name
+                            )),
+                        ))
                     }
                 }
             }
@@ -1737,46 +1828,39 @@ impl<'d> Inserter<'d> {
         if self.table.checks.is_empty() {
             return Ok(true);
         }
-        // SELECT <check>, ... FROM (SELECT <value> AS <column>, ...)
-        let cols: Vec<ResultColumn> = self
-            .table
-            .columns
-            .iter()
-            .zip(row)
-            .map(|(c, v)| ResultColumn::Expr {
-                expr: AExpr::Literal(v.clone()),
-                alias: Some(c.name.clone()),
-                text: String::new(),
-            })
-            .collect();
-        let inner = select_of(cols, Vec::new(), None);
-        let from = vec![FromItem {
-            join: JoinKind::Inner,
-            natural: false,
-            source: TableSource::Subquery(Box::new(inner)),
-            alias: Some(self.table.name.clone()),
-            on: None,
-            using: Vec::new(),
-            indexed: Indexed::Any,
-        }];
+        // The row is visible by column name, with each column's affinity
+        // and collation, as the CHECK expressions see it in SQLite.
         let tests = self
             .table
             .checks
             .iter()
             .map(|(_, e)| result(e.clone()))
             .collect();
-        let rs = self.db.run_select(&select_of(tests, from, None), true)?;
+        let ctx = crate::bind::RowContext {
+            name: self.table.name.clone(),
+            columns: self.table.columns.iter().map(|c| c.name.clone()).collect(),
+            values: row.to_vec(),
+            rowid: None,
+            bare: true,
+            types: col_types(&self.table),
+        };
+        let rs = crate::bind::with_row_contexts(vec![ctx], || {
+            self.db
+                .run_select(&select_of(tests, Vec::new(), None), true)
+        })?;
         let Some(vals) = rs.rows.first() else {
             return Ok(true);
         };
         for (v, (label, _)) in vals.iter().zip(&self.table.checks) {
             if v.truth() == Some(false) {
-                if self.conflict == OnConflict::Ignore {
+                let how = self.effective(None);
+                if how == OnConflict::Ignore {
                     return Ok(false);
                 }
-                return Err(Error::Constraint(format!(
-                    "CHECK constraint failed: {label}"
-                )));
+                return Err(self.fail_with(
+                    how,
+                    Error::Constraint(format!("CHECK constraint failed: {label}")),
+                ));
             }
         }
         Ok(true)
@@ -1891,6 +1975,7 @@ impl<'d> Inserter<'d> {
         row: Vec<Value>,
         given_rowid: Option<i64>,
     ) -> Result<Option<(i64, Vec<Value>)>> {
+        let given_rowid = self.note_autoincrement(&row, given_rowid)?;
         let Some(mut row) = self.prepare(row, given_rowid)? else {
             return Ok(None);
         };
@@ -1912,11 +1997,29 @@ impl<'d> Inserter<'d> {
         Ok(Some((rowid, row)))
     }
 
+    /// AUTOINCREMENT: SQLite records the row's rowid in the sequence as
+    /// soon as it is known, before any constraint is checked, so a row
+    /// that IGNORE, DO NOTHING or an upsert then drops still counts.
+    /// Returns the rowid the row then takes.
+    fn note_autoincrement(&self, row: &[Value], given_rowid: Option<i64>) -> Result<Option<i64>> {
+        if !self.table.autoincrement || self.table.without_rowid {
+            return Ok(given_rowid);
+        }
+        let mut probe = row.to_vec();
+        if let Some(ipk) = self.table.ipk {
+            probe[ipk] = probe[ipk].clone().apply_affinity(Affinity::Integer);
+        }
+        let rowid = self.new_rowid(&probe, given_rowid)?;
+        self.bump_sequence(rowid)?;
+        Ok(Some(rowid))
+    }
+
     /// Insert a row, or report the upsert that its conflict calls for.
     fn insert_or_upsert(&mut self, row: Vec<Value>, given_rowid: Option<i64>) -> Result<Inserted> {
         // `excluded` is the row as proposed: defaults filled in, no
         // affinity yet (what SQLite shows).
         let proposed = row.clone();
+        let given_rowid = self.note_autoincrement(&row, given_rowid)?;
         let Some(mut row) = self.prepare(row, given_rowid)? else {
             return Ok(Inserted::Skipped);
         };
@@ -2206,7 +2309,7 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
         }
     }
     ins_.upsert = ins.upsert.clone();
-    let upd = Inserter::new(db, &table, OnConflict::Abort)?;
+    let upd = Inserter::new(db, &table, OnConflict::Default)?;
     let upd_triggered = !ins.upsert.is_empty() && has_triggers(db, &table.name, Event::Update);
     let mut ret = Returning::new(db, &table, &ins.returning)?;
     let mut changes = 0;
@@ -2236,7 +2339,13 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
                     _ => None,
                 })
             });
-            let before = trigger_row(&table, Some((r.unwrap_or(-1), &row)), None);
+            // BEFORE triggers see NEW with the columns' affinity applied.
+            let shown: Vec<Value> = row
+                .iter()
+                .zip(&table.columns)
+                .map(|(v, c)| v.clone().apply_affinity(c.affinity))
+                .collect();
+            let before = trigger_row(&table, Some((r.unwrap_or(-1), &shown)), None);
             if !fire(
                 db,
                 &table.name,
@@ -2269,6 +2378,7 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
                         values: old.clone(),
                         rowid: (!table.without_rowid).then_some(rowid),
                         bare: true,
+                        types: col_types(&table),
                     },
                     crate::bind::RowContext {
                         name: "excluded".into(),
@@ -2276,6 +2386,7 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
                         values: excluded,
                         rowid: None,
                         bare: false,
+                        types: col_types(&table),
                     },
                 ];
                 let mut exprs = vec![result(
@@ -2350,6 +2461,52 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
 
 /// A target row of an UPDATE or DELETE: rowid, old row, extra values.
 type TargetRow = (i64, Vec<Value>, Vec<Value>);
+
+/// Each column's affinity and collation, for a row made visible to SQL.
+fn col_types(table: &Table) -> Vec<(Affinity, Collation)> {
+    table
+        .columns
+        .iter()
+        .map(|c| (c.affinity, c.collation))
+        .collect()
+}
+
+/// SQLite updates or deletes in one pass over the WHERE scan only when
+/// nothing can see the order (no triggers or RETURNING, no REPLACE, the
+/// key unchanged, no subquery in the WHERE). Otherwise it first collects
+/// the keys and then visits the rows in key order: rowid, or the primary
+/// key of a WITHOUT ROWID table. Triggers and RETURNING show that order.
+fn in_key_order(table: &Table, rows: &mut [TargetRow]) {
+    if !table.without_rowid {
+        rows.sort_by_key(|r| r.0);
+        return;
+    }
+    rows.sort_by(|a, b| {
+        for k in &table.pk {
+            let mut o = a.1[k.col].compare(&b.1[k.col], k.collation);
+            if k.desc {
+                o = o.reverse();
+            }
+            if o != std::cmp::Ordering::Equal {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+}
+
+/// Does a WHERE clause contain a subquery?
+fn has_subquery(e: &AExpr) -> bool {
+    if matches!(
+        e,
+        AExpr::Subquery(_) | AExpr::Exists(_) | AExpr::InSelect { .. }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    crate::sql::ast::for_each_child(e, &mut |c| found |= has_subquery(c));
+    found
+}
 
 /// The rows of `table` a statement changes, joined with `from` (UPDATE
 /// ... FROM) under the name `alias`. With a join, each target row comes
@@ -2471,7 +2628,10 @@ fn delete(db: &Database, del: &ast::Delete) -> Result<ResultSet> {
             ..Default::default()
         });
     }
-    let rows = target_rows_from(db, &table, None, &del.with, &[], &del.where_, Vec::new())?;
+    let mut rows = target_rows_from(db, &table, None, &del.with, &[], &del.where_, Vec::new())?;
+    if triggered || !del.returning.is_empty() || del.where_.as_ref().is_some_and(has_subquery) {
+        in_key_order(&table, &mut rows);
+    }
     for (rowid, row, _) in &rows {
         if triggered {
             let tr = trigger_row(&table, None, Some((*rowid, row)));
@@ -2562,7 +2722,7 @@ fn update(db: &Database, up: &ast::Update) -> Result<ResultSet> {
             None => return Err(Error::Sql(format!("no such column: {name}"))),
         }
     }
-    let rows = target_rows_from(
+    let mut rows = target_rows_from(
         db,
         &table,
         up.alias.as_deref(),
@@ -2572,6 +2732,27 @@ fn update(db: &Database, up: &ast::Update) -> Result<ResultSet> {
         sets.iter().map(|(_, e)| e.clone()).collect(),
     )?;
     let ins = Inserter::new(db, &table, up.on_conflict)?;
+    // Changing the key, or REPLACE, also rule out SQLite's one pass.
+    let changes_key = sets.iter().any(|(t, _)| match t {
+        None => true,
+        Some(i) => table.ipk == Some(*i) || table.pk.iter().any(|k| k.col == *i),
+    });
+    let replace = up.on_conflict == OnConflict::Replace
+        || (up.on_conflict == OnConflict::Default
+            && (table.pk_conflict == Some(OnConflict::Replace)
+                || table
+                    .indexes
+                    .iter()
+                    .any(|i| i.on_conflict == Some(OnConflict::Replace))));
+    if up.from.is_empty()
+        && (triggered
+            || !up.returning.is_empty()
+            || changes_key
+            || replace
+            || up.where_.as_ref().is_some_and(has_subquery))
+    {
+        in_key_order(&table, &mut rows);
+    }
     let targets: Vec<Option<usize>> = sets.iter().map(|(t, _)| *t).collect();
     let mut changes = 0;
     let mut ret = Returning::new(db, &table, &up.returning)?;
@@ -2623,9 +2804,7 @@ fn apply_update(
             row[ipk] = Value::Int(new_rowid);
         }
     }
-    let Some(mut row) = ins.prepare(row, Some(new_rowid))? else {
-        return Ok(None);
-    };
+    let mut row = ins.shape(row, Some(new_rowid))?;
     if let Some(ipk) = table.ipk {
         row[ipk] = Value::Int(new_rowid);
     }
@@ -2651,6 +2830,9 @@ fn apply_update(
             return Ok(None);
         }
     }
+    let Some(row) = ins.check_row(row)? else {
+        return Ok(None);
+    };
     // Take the old row out first so it never conflicts with itself.
     ins.delete_row(rowid, &old)?;
     if !ins.resolve_conflicts(&row, new_rowid)? {
@@ -2726,6 +2908,7 @@ impl Returning {
             values: row.to_vec(),
             rowid: (!table.without_rowid).then_some(rowid),
             bare: true,
+            types: col_types(table),
         };
         crate::bind::with_row_contexts(vec![ctx], || {
             db.run_select(&select_of(self.cols.clone(), Vec::new(), None), run)
@@ -2833,6 +3016,7 @@ fn instead_of(
             (_, v) => v,
         };
         let row = crate::bind::TriggerRow {
+            colls: vec![Collation::Binary; cols.len()],
             columns: cols.clone(),
             new: new.map(|v| (0, v)),
             old: old.map(|v| (0, v)),

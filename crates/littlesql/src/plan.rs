@@ -15,6 +15,15 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub enum Expr {
     Lit(Value),
+    /// A value standing for a column of a row that is not read through a
+    /// cursor (the row being checked or returned, a trigger's NEW / OLD):
+    /// it compares with the column's affinity, if it has one, and its
+    /// collation.
+    Typed {
+        v: Value,
+        aff: Option<Affinity>,
+        coll: Collation,
+    },
     /// Column `col` of the current row of cursor `cur`. For tables the
     /// index one past the last column is the rowid.
     Col {
@@ -386,6 +395,7 @@ pub fn affinity(e: &Expr) -> Affinity {
         Expr::Col { aff, .. } => *aff,
         Expr::Cast(_, aff) => *aff,
         Expr::Gen { aff, .. } => *aff,
+        Expr::Typed { aff, .. } => aff.unwrap_or(Affinity::Blob),
         Expr::Collate(inner, _) => affinity(inner),
         Expr::Subquery(s) => s.query.cols.first().map_or(Affinity::Blob, |c| c.aff),
         _ => Affinity::Blob,
@@ -396,7 +406,9 @@ pub fn affinity(e: &Expr) -> Affinity {
 pub fn collation(e: &Expr) -> Option<(Collation, bool)> {
     match e {
         Expr::Collate(_, c) => Some((*c, true)),
-        Expr::Col { coll, .. } | Expr::Gen { coll, .. } => Some((*coll, false)),
+        Expr::Col { coll, .. } | Expr::Gen { coll, .. } | Expr::Typed { coll, .. } => {
+            Some((*coll, false))
+        }
         Expr::Cast(inner, _) | Expr::Unary(UnaryOp::Pos, inner) => collation(inner),
         Expr::Unary(_, inner) => collation(inner).filter(|c| c.1),
         Expr::Arith(_, l, r) => {
@@ -430,6 +442,7 @@ pub fn decl_affinity(e: &Expr) -> Option<Affinity> {
     match e {
         Expr::Col { aff, .. } | Expr::Gen { aff, .. } | Expr::Cast(_, aff) => Some(*aff),
         Expr::Collate(inner, _) => decl_affinity(inner),
+        Expr::Typed { aff, .. } => *aff,
         Expr::Subquery(s) => s.query.cols.first().filter(|c| c.declared).map(|c| c.aff),
         _ => None,
     }
@@ -476,7 +489,7 @@ pub fn cmp_affinity(a: Affinity, b: Affinity) -> Affinity {
 /// inside its subqueries.
 pub fn refs(e: &Expr, out: &mut Vec<usize>) {
     match e {
-        Expr::Lit(_) | Expr::Agg { .. } | Expr::Window(_) => {}
+        Expr::Lit(_) | Expr::Typed { .. } | Expr::Agg { .. } | Expr::Window(_) => {}
         Expr::Col { cur, .. } => out.push(*cur),
         Expr::Unary(_, a)
         | Expr::IsNull(a, _)
@@ -537,7 +550,7 @@ pub fn refs(e: &Expr, out: &mut Vec<usize>) {
 pub fn cols_of(e: &Expr, cur: usize, out: &mut Vec<usize>) {
     let mut go = |x: &Expr| cols_of(x, cur, out);
     match e {
-        Expr::Lit(_) | Expr::Agg { .. } | Expr::Window(_) => {}
+        Expr::Lit(_) | Expr::Typed { .. } | Expr::Agg { .. } | Expr::Window(_) => {}
         Expr::Subquery(_) | Expr::Exists(_) => {}
         Expr::Col { cur: c, col, .. } | Expr::Gen { cur: c, col, .. } => {
             if *c == cur {
@@ -593,7 +606,11 @@ pub fn cols_of(e: &Expr, cur: usize, out: &mut Vec<usize>) {
 /// Visit every subquery that appears directly inside `e`.
 pub fn subqueries<'a>(e: &'a Expr, out: &mut Vec<&'a Rc<Subquery>>) {
     match e {
-        Expr::Lit(_) | Expr::Agg { .. } | Expr::Window(_) | Expr::Col { .. } => {}
+        Expr::Lit(_)
+        | Expr::Typed { .. }
+        | Expr::Agg { .. }
+        | Expr::Window(_)
+        | Expr::Col { .. } => {}
         Expr::Unary(_, a)
         | Expr::IsNull(a, _)
         | Expr::Cast(a, _)

@@ -456,6 +456,10 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// `AS (expr) [STORED | VIRTUAL]`.
     pub generated: Option<Generated>,
+    /// ON CONFLICT clauses of its PRIMARY KEY, NOT NULL and UNIQUE.
+    pub pk_conflict: Option<OnConflict>,
+    pub not_null_conflict: Option<OnConflict>,
+    pub unique_conflict: Option<OnConflict>,
     /// Column-level CHECK constraints.
     pub checks: Vec<Check>,
 }
@@ -487,8 +491,9 @@ pub struct IndexedColumn {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableConstraint {
-    PrimaryKey(Vec<IndexedColumn>),
-    Unique(Vec<IndexedColumn>),
+    /// Columns, and the constraint's own ON CONFLICT clause.
+    PrimaryKey(Vec<IndexedColumn>, Option<OnConflict>),
+    Unique(Vec<IndexedColumn>, Option<OnConflict>),
     Check(Check),
     /// FOREIGN KEY constraints are parsed and, as in SQLite by default,
     /// not enforced.
@@ -534,7 +539,14 @@ pub struct CreateView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnConflict {
+    /// No `OR ...` given: each constraint's own ON CONFLICT clause
+    /// applies (ABORT when it has none).
+    Default,
     Abort,
+    /// Stop, keeping what earlier rows of the statement changed.
+    Fail,
+    /// Stop and roll back the whole transaction.
+    Rollback,
     Ignore,
     Replace,
 }

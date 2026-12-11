@@ -343,8 +343,14 @@ fn column_refs(
     let mut skip_depth: Option<usize> = None;
     // Inside a trigger's `UPDATE OF a, b ON t`: names of t's columns.
     let mut in_of_list = false;
+    // In a partial index's WHERE, which follows the column list.
+    let mut in_index_where = false;
     for i in 0..toks.len() {
         let t = &toks[i].tok;
+        if own_index && depth == 0 && is_kw(Some(&toks[i]), &["WHERE"]) {
+            in_index_where = true;
+            continue;
+        }
         if own_trigger && depth == 0 {
             if is_kw(Some(&toks[i]), &["OF"]) {
                 in_of_list = true;
@@ -399,7 +405,7 @@ fn column_refs(
                 // A column definition's name, or a name inside a constraint.
                 (depth == 1 && (is_op(prev, "(") || is_op(prev, ","))) || depth >= 2
             }
-            None if own_index => depth >= 1,
+            None if own_index => depth >= 1 || in_index_where,
             None => unambiguous,
         };
         if hit {
@@ -499,7 +505,9 @@ fn add_column(
             "Cannot add a NOT NULL column with default value NULL".into(),
         ));
     }
-    // Splice the definition in before the table's closing parenthesis.
+    // Splice the definition in where SQLite does (its addColOffset): at the
+    // comma that starts the table constraints, or else at the closing
+    // parenthesis, keeping the text on either side as it is.
     let schema = db.target_schema();
     let r = schema
         .rows
@@ -509,28 +517,40 @@ fn add_column(
     let sql = r.sql.clone().unwrap_or_default();
     let toks = tokenize(&sql)?;
     let mut depth = 0i32;
-    let mut close = None;
-    for tk in &toks {
+    let mut at = None;
+    for (i, tk) in toks.iter().enumerate() {
         match tk.tok {
             Tok::Op("(") => depth += 1,
             Tok::Op(")") => {
                 depth -= 1;
                 if depth == 0 {
-                    close = Some(tk.start);
+                    at = Some(tk.start);
+                    break;
+                }
+            }
+            Tok::Op(",") if depth == 1 => {
+                let starts_constraint = matches!(
+                    toks.get(i + 1).map(|t| &t.tok),
+                    Some(Tok::Word(w)) if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
+                        .iter()
+                        .any(|k| w.eq_ignore_ascii_case(k))
+                );
+                if starts_constraint {
+                    at = Some(tk.start);
                     break;
                 }
             }
             _ => {}
         }
     }
-    let close = close.ok_or_else(|| {
+    let at = at.ok_or_else(|| {
         Error::Unsupported("ALTER TABLE on a table created AS SELECT without columns".into())
     })?;
     let new_sql = format!(
         "{}, {}{}",
-        sql[..close].trim_end(),
-        text.trim(),
-        &sql[close..]
+        &sql[..at],
+        text.trim().trim_end_matches(';').trim_end(),
+        &sql[at..]
     );
     update_row(db, w, r, &r.name, &r.tbl_name, Some(&new_sql))?;
     Ok(())
@@ -560,15 +580,23 @@ fn drop_column(db: &Database, w: &Writer, t: &crate::schema::Table, col: &str) -
             )));
         }
     }
+    // What SQLite reports when an object still names the column once it
+    // is gone (it re-parses the schema without it).
+    let after_drop = |kind: &str, name: &str, as_written: &str| {
+        Err(Error::Runtime(format!(
+            "error in {kind} {name} after drop column: no such column: {as_written}"
+        )))
+    };
     for ix in &t.indexes {
         if ix.cols.iter().any(|c| c.col == ci) {
-            return Err(Error::Sql(match &ix.sql {
-                None => format!("cannot drop UNIQUE column: \"{col}\""),
-                Some(_) => format!(
-                    "error in index {} after drop column: no such column: {col}",
-                    ix.name
-                ),
-            }));
+            return match &ix.sql {
+                // A one-column UNIQUE constraint marks the column itself.
+                None if ix.cols.len() == 1 => {
+                    Err(Error::Sql(format!("cannot drop UNIQUE column: \"{col}\"")))
+                }
+                None => after_drop("table", &t.name, col),
+                Some(_) => after_drop("index", &ix.name, col),
+            };
         }
     }
     if t.columns.len() == 1 {
@@ -581,12 +609,39 @@ fn drop_column(db: &Database, w: &Writer, t: &crate::schema::Table, col: &str) -
             continue;
         }
         let toks = tokenize(sql)?;
-        if !column_refs(db, &toks, r, &t.name, col).is_empty() {
-            return fail(&format!("used by {} {}", r.kind, r.name));
+        if let Some(&i) = column_refs(db, &toks, r, &t.name, col).first() {
+            // Named as written: `new.b` in a trigger, `b` elsewhere.
+            let written = match (
+                i.checked_sub(2).map(|p| &toks[p].tok),
+                toks.get(i.wrapping_sub(1)),
+            ) {
+                (Some(Tok::Word(q) | Tok::Quoted { name: q, .. }), Some(dot))
+                    if is_op(Some(dot), ".") =>
+                {
+                    format!("{q}.{col}")
+                }
+                _ => col.to_string(),
+            };
+            return after_drop(&r.kind, &r.name, &written);
         }
     }
-    if t.checks.iter().any(|(_, e)| ast_mentions(e, col)) {
-        return fail("used by a CHECK constraint");
+    // CHECKs of other columns and of the table; the column's own go with it.
+    let others_checks: Vec<crate::sql::ast::Expr> = match crate::sql::parser::parse_one(&t.sql) {
+        Ok(crate::sql::ast::Stmt::CreateTable(ct)) => ct
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != ci)
+            .flat_map(|(_, c)| c.checks.iter().map(|k| k.expr.clone()))
+            .chain(ct.constraints.iter().filter_map(|c| match c {
+                crate::sql::ast::TableConstraint::Check(k) => Some(k.expr.clone()),
+                _ => None,
+            }))
+            .collect(),
+        _ => t.checks.iter().map(|(_, e)| e.clone()).collect(),
+    };
+    if others_checks.iter().any(|e| ast_mentions(e, col)) {
+        return after_drop("table", &t.name, col);
     }
     // Remove the definition from the stored SQL: from its name up to the
     // next top-level comma (or the preceding one, for the last column).

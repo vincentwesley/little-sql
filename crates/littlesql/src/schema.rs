@@ -31,6 +31,8 @@ pub struct Column {
     pub generated: Option<ast::Generated>,
     /// The DEFAULT as written.
     pub default_text: Option<String>,
+    /// The NOT NULL constraint's own ON CONFLICT clause.
+    pub not_null_conflict: Option<ast::OnConflict>,
 }
 
 impl Column {
@@ -76,6 +78,8 @@ pub struct Index {
     pub exprs: Vec<Option<ast::Expr>>,
     /// A partial index's WHERE.
     pub where_: Option<ast::Expr>,
+    /// For an automatic index, its constraint's own ON CONFLICT clause.
+    pub on_conflict: Option<ast::OnConflict>,
 }
 
 impl Index {
@@ -113,6 +117,9 @@ pub struct Table {
     pub strict: bool,
     /// Generated columns in the order their values are computed.
     pub gen_order: Vec<usize>,
+    /// The PRIMARY KEY's own ON CONFLICT clause (for the rowid of an
+    /// INTEGER PRIMARY KEY, or a WITHOUT ROWID key).
+    pub pk_conflict: Option<ast::OnConflict>,
 }
 
 impl Table {
@@ -216,19 +223,50 @@ fn const_default(e: &ast::Expr) -> Value {
     }
 }
 
-/// The key columns of every UNIQUE / PRIMARY KEY constraint that SQLite
-/// backs with an automatic index, in the order SQLite numbers them.
-pub(crate) fn auto_index_keys(ct: &CreateTable, table: &Table) -> Result<Vec<Vec<IndexCol>>> {
-    let mut keys: Vec<Vec<IndexCol>> = Vec::new();
-    let add = |cols: Vec<IndexCol>, keys: &mut Vec<Vec<IndexCol>>| {
+/// An automatic index SQLite creates for a UNIQUE or PRIMARY KEY
+/// constraint, in its numbering order.
+pub(crate) struct AutoSlot {
+    pub cols: Vec<IndexCol>,
+    /// False only for a WITHOUT ROWID table's primary key, which is the
+    /// table itself and has no row in sqlite_schema (but takes a number).
+    pub stored: bool,
+    /// The constraint's own ON CONFLICT clause.
+    pub conflict: Option<ast::OnConflict>,
+}
+
+/// For each stored automatic index, its number `N` in
+/// `sqlite_autoindex_<table>_N`.
+pub(crate) fn auto_index_numbers(ct: &CreateTable, table: &Table) -> Result<Vec<usize>> {
+    Ok(auto_index_slots(ct, table)?
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.stored)
+        .map(|(i, _)| i + 1)
+        .collect())
+}
+
+/// Every automatic index in SQLite's numbering order. A constraint on the
+/// same columns as an earlier one adds no index (SQLite keeps the first,
+/// and its ON CONFLICT clause).
+pub(crate) fn auto_index_slots(ct: &CreateTable, table: &Table) -> Result<Vec<AutoSlot>> {
+    let mut keys: Vec<AutoSlot> = Vec::new();
+    let add = |cols: Vec<IndexCol>,
+               stored: bool,
+               conflict: Option<ast::OnConflict>,
+               keys: &mut Vec<AutoSlot>| {
         let dup = keys.iter().any(|k| {
-            k.len() == cols.len()
-                && k.iter()
+            k.cols.len() == cols.len()
+                && k.cols
+                    .iter()
                     .zip(&cols)
                     .all(|(a, b)| a.col == b.col && a.collation == b.collation)
         });
         if !dup {
-            keys.push(cols);
+            keys.push(AutoSlot {
+                cols,
+                stored,
+                conflict,
+            });
         }
     };
     let resolve = |cols: &[ast::IndexedColumn]| -> Result<Vec<IndexCol>> {
@@ -261,23 +299,29 @@ pub(crate) fn auto_index_keys(ct: &CreateTable, table: &Table) -> Result<Vec<Vec
                 desc: false,
             }]
         };
-        if c.primary_key && table.ipk != Some(i) && !ct.without_rowid {
-            add(single(), &mut keys);
+        if c.primary_key && table.ipk != Some(i) {
+            if ct.without_rowid {
+                add(table.pk.clone(), false, c.pk_conflict, &mut keys);
+            } else {
+                add(single(), true, c.pk_conflict, &mut keys);
+            }
         }
         if c.unique {
-            add(single(), &mut keys);
+            add(single(), true, c.unique_conflict, &mut keys);
         }
     }
     for tc in &ct.constraints {
         match tc {
-            TableConstraint::PrimaryKey(cols) => {
+            TableConstraint::PrimaryKey(cols, oc) => {
                 let k = resolve(cols)?;
                 let is_ipk = k.len() == 1 && table.ipk == Some(k[0].col);
-                if !is_ipk && !ct.without_rowid {
-                    add(k, &mut keys);
+                if ct.without_rowid {
+                    add(table.pk.clone(), false, *oc, &mut keys);
+                } else if !is_ipk {
+                    add(k, true, *oc, &mut keys);
                 }
             }
-            TableConstraint::Unique(cols) => add(resolve(cols)?, &mut keys),
+            TableConstraint::Unique(cols, oc) => add(resolve(cols)?, true, *oc, &mut keys),
             TableConstraint::Check(_) | TableConstraint::Other => {}
         }
     }
@@ -376,6 +420,7 @@ pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Res
             default: c.default.clone(),
             generated: c.generated.clone(),
             default_text: c.default_text.clone(),
+            not_null_conflict: c.not_null_conflict,
         });
     }
     if !columns.is_empty() && columns.iter().all(|c| c.generated.is_some()) {
@@ -415,6 +460,17 @@ pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Res
         pager: None,
         strict: ct.strict,
         gen_order,
+        pk_conflict: ct
+            .columns
+            .iter()
+            .find(|c| c.primary_key)
+            .and_then(|c| c.pk_conflict)
+            .or_else(|| {
+                ct.constraints.iter().find_map(|c| match c {
+                    TableConstraint::PrimaryKey(_, oc) => *oc,
+                    _ => None,
+                })
+            }),
     };
     if ct.strict {
         for c in table.columns.iter_mut() {
@@ -452,7 +508,7 @@ pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Res
         }
     }
     for tc in &ct.constraints {
-        if let TableConstraint::PrimaryKey(cols) = tc {
+        if let TableConstraint::PrimaryKey(cols, _) = tc {
             for c in cols {
                 let name = c
                     .name
@@ -650,6 +706,7 @@ impl Schema {
                                 primary: false,
                                 exprs,
                                 where_: ci.where_.clone(),
+                                on_conflict: None,
                             }
                         }
                         _ => Index {
@@ -665,6 +722,7 @@ impl Schema {
                             primary: false,
                             exprs: Vec::new(),
                             where_: None,
+                            on_conflict: None,
                         },
                     };
                     table.indexes.push(Rc::new(idx));
@@ -674,17 +732,24 @@ impl Schema {
         for (tkey, mut list) in auto {
             list.sort_by_key(|(n, _)| *n);
             let (table, ct) = tables.get_mut(&tkey).unwrap();
-            let keys = ct
+            let slots: Vec<AutoSlot> = ct
                 .as_ref()
-                .and_then(|ct| auto_index_keys(ct, table).ok())
-                .unwrap_or_default();
-            let matched = keys.len() == list.len();
+                .and_then(|ct| auto_index_slots(ct, table).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.stored)
+                .collect();
+            let matched = slots.len() == list.len();
             for (i, (_, r)) in list.iter().enumerate() {
                 table.indexes.push(Rc::new(Index {
                     name: r.name.clone(),
                     table: table.name.clone(),
                     root: r.root,
-                    cols: if matched { keys[i].clone() } else { Vec::new() },
+                    cols: if matched {
+                        slots[i].cols.clone()
+                    } else {
+                        Vec::new()
+                    },
                     unique: true,
                     usable: matched,
                     sql: None,
@@ -693,6 +758,7 @@ impl Schema {
                     primary: false,
                     exprs: Vec::new(),
                     where_: None,
+                    on_conflict: if matched { slots[i].conflict } else { None },
                 }));
             }
         }
@@ -728,6 +794,7 @@ impl Schema {
                             primary: false,
                             exprs: ix.exprs.clone(),
                             where_: ix.where_.clone(),
+                            on_conflict: ix.on_conflict,
                         })
                     })
                     .collect();
@@ -744,6 +811,7 @@ impl Schema {
                     primary: true,
                     exprs: Vec::new(),
                     where_: None,
+                    on_conflict: None,
                 }));
             }
             t.pager = self.pager.clone();

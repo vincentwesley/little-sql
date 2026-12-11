@@ -2147,7 +2147,7 @@ impl<'a> Exec<'a> {
 
     pub fn eval(&mut self, e: &Expr) -> Result<Value> {
         Ok(match e {
-            Expr::Lit(v) => v.clone(),
+            Expr::Lit(v) | Expr::Typed { v, .. } => v.clone(),
             Expr::Col { cur, col, .. } => self.rows[*cur].get(*col).cloned().unwrap_or(Value::Null),
             Expr::Agg { slot, idx } => self.aggs[*slot].get(*idx).cloned().unwrap_or(Value::Null),
             Expr::Window(i) => self.win_vals.get(*i).cloned().unwrap_or(Value::Null),
