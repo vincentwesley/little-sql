@@ -44,11 +44,26 @@ assert.equal(one("SELECT 1 + 1").rows[0][0][1], "2");
 const results = JSON.parse(fs.readFileSync(path.join(dist, "results.json"), "utf8"));
 assert.ok(results.suites.length >= 2);
 
-// 6. Every example on the page runs without an error.
-const app = fs.readFileSync(path.join(dist, "app.js"), "utf8");
-const examples = [...app.matchAll(/sql: `([^`]*)`/g)].map((m) => m[1]);
+// 6. Every example for the demo database runs without an error.
+const { SAMPLES, FILE_EXAMPLES } = await import(path.join(dist, "lib/samples.js"));
+const demo = SAMPLES.find((s) => s.file === "demo.db");
+const examples = [...demo.examples, ...FILE_EXAMPLES].map((e) => e.sql);
 assert.ok(examples.length >= 5);
 for (const sql of examples) one(sql);
+
+// 6b. The made-up sample databases build in the browser engine, and every
+// one of their examples runs.
+let built = 0;
+for (const s of SAMPLES.filter((x) => !x.file)) {
+  const e = await Engine.load(fs.readFileSync(path.join(dist, "littlesql.wasm")));
+  e.open(null);
+  if (s.setup) assert.equal(e.exec(s.setup, { maxRows: 0, maxSteps: 0 }).error, null, `${s.id} setup`);
+  for (const ex of s.examples) {
+    const res = e.exec(ex.sql);
+    assert.equal(res.error, null, `${s.id}: ${ex.title}: ${res.error}`);
+    built++;
+  }
+}
 
 // 7. Writes work in the browser build, and the exported file reopens.
 one("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES ('hello'), ('world')");
@@ -61,4 +76,4 @@ assert.equal(notes.error, null);
 assert.equal(notes.results[0].rows[0][0][1], "hello,world");
 assert.equal(notes.results[1].rows[0][0][1], "ok");
 
-console.log(`playground smoke test passed (${examples.length} examples ran)`);
+console.log(`playground smoke test passed (${examples.length} demo examples and ${built} sample examples ran)`);

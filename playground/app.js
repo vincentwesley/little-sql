@@ -1,141 +1,40 @@
-// The playground page: talks to the engine in worker.js, draws results,
-// query plans and the test report.
+// The playground page: talks to the engine in worker.js and draws the
+// editor, schema, history, results, query plans and the test report.
+// The logic that needs no page lives in lib/ (tested in playground/test/).
+
+import { SAMPLES, FILE_EXAMPLES, sampleById } from "./lib/samples.js";
+import {
+  statementRanges, statementAt, toggleComment, indentLines, findWord, lineCol, isReadOnly,
+} from "./lib/sql-text.js";
+import { explainError, isParseError } from "./lib/errors.js";
+import { HISTORY_KEY, addEntry, searchHistory, parseHistory, timeAgo, stepHistory } from "./lib/history.js";
+import {
+  numericColumns, csvOf, sortRows, planText, plural, duration, fileStem,
+} from "./lib/results.js";
 
 const $ = (s) => document.querySelector(s);
+const sqlBox = $("#sql");
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const MOD = isMac ? "⌘" : "Ctrl";
 
-const EXAMPLES = [
-  {
-    title: "Average price by town, 2026",
-    sql: `SELECT town, count(*) AS sales, round(avg(price)) AS avg_price
-FROM sales
-WHERE month >= '2026-01'
-GROUP BY town
-ORDER BY avg_price DESC;`,
-  },
-  {
-    title: "Ten most expensive flats",
-    sql: `SELECT month, town, flat_type, block, street, storey_range, price
-FROM sales
-ORDER BY price DESC
-LIMIT 10;`,
-  },
-  {
-    title: "Index search: one town, one year",
-    sql: `-- The plan shows an index search on (town_id, month), not a scan.
-SELECT month, flat_type, storey_range, price
-FROM resale
-WHERE town_id = (SELECT id FROM towns WHERE name = 'PUNGGOL')
-  AND month BETWEEN '2026-01' AND '2026-12'
-ORDER BY month DESC, price DESC
-LIMIT 20;`,
-  },
-  {
-    title: "Price per square metre by region and year",
-    sql: `SELECT t.region, substr(r.month, 1, 4) AS year,
-       round(avg(r.price / r.floor_area_sqm)) AS price_per_sqm
-FROM resale r JOIN towns t ON t.id = r.town_id
-WHERE r.flat_type = '4 ROOM'
-GROUP BY 1, 2
-ORDER BY 1, 2;`,
-  },
-  {
-    title: "Million-dollar flats per year",
-    sql: `SELECT substr(month, 1, 4) AS year,
-       count(*) FILTER (WHERE price >= 1000000) AS million_plus,
-       count(*) AS all_sales,
-       printf('%.2f%%', 100.0 * count(*) FILTER (WHERE price >= 1000000) / count(*)) AS share
-FROM resale
-GROUP BY year
-ORDER BY year;`,
-  },
-  {
-    title: "Covering index: price range by flat type",
-    sql: `-- Answered from the index alone (COVERING INDEX in the plan).
-SELECT flat_type, min(price), max(price), count(*)
-FROM resale
-WHERE flat_type IN ('3 ROOM', '4 ROOM', '5 ROOM')
-GROUP BY flat_type;`,
-  },
-  {
-    title: "Subquery: towns above the national average",
-    sql: `SELECT name, region,
-       (SELECT round(avg(price)) FROM resale r WHERE r.town_id = t.id) AS avg_price
-FROM towns t
-WHERE (SELECT avg(price) FROM resale r WHERE r.town_id = t.id)
-      > (SELECT avg(price) FROM resale)
-ORDER BY avg_price DESC;`,
-  },
-  {
-    title: "Window functions: priciest flat per town, and running totals",
-    sql: `SELECT town, month, flat_type, price,
-       rank() OVER (PARTITION BY town ORDER BY price DESC) AS rank_in_town,
-       sum(price) OVER (PARTITION BY town ORDER BY month
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
-FROM sales
-WHERE month >= '2026-10'
-ORDER BY town, rank_in_town
-LIMIT 30;`,
-  },
-  {
-    title: "JSON: each region as a document",
-    sql: `SELECT region,
-       json_group_array(json_object('town', name, 'sales', n)) AS towns
-FROM (SELECT t.region, t.name, count(*) AS n
-      FROM resale r JOIN towns t ON t.id = r.town_id
-      WHERE r.month >= '2026-01'
-      GROUP BY t.region, t.name)
-GROUP BY region;`,
-  },
-  {
-    title: "json_each: a JSON list as a table",
-    sql: `SELECT j.value AS flat_type,
-       count(s.price) AS sales,
-       round(avg(s.price)) AS avg_price
-FROM json_each('["3 ROOM", "4 ROOM", "5 ROOM", "EXECUTIVE"]') AS j
-LEFT JOIN sales s ON s.flat_type = j.value AND s.month >= '2026-01'
-GROUP BY j.key
-ORDER BY j.key;`,
-  },
-  {
-    title: "Recursive CTE: monthly sales with gaps filled",
-    sql: `WITH RECURSIVE months(m) AS (
-  SELECT '2025-01'
-  UNION ALL
-  SELECT strftime('%Y-%m', m || '-01', '+1 month') FROM months WHERE m < '2025-12'
-)
-SELECT m AS month,
-       (SELECT count(*) FROM resale WHERE month = m AND town_id = 1) AS ang_mo_kio
-FROM months;`,
-  },
-  {
-    title: "Lease decay: remaining lease vs price",
-    sql: `SELECT (2026 - lease_commence_year) / 10 * 10 AS age_band,
-       count(*) AS sales,
-       round(avg(price)) AS avg_price
-FROM resale
-WHERE flat_type = '4 ROOM' AND month >= '2026-01'
-GROUP BY age_band
-ORDER BY age_band;`,
-  },
-  {
-    title: "Writing: a table of your own (then Download)",
-    sql: `-- Changes stay in your browser; "Download this database" saves them.
-CREATE TABLE IF NOT EXISTS shortlist(
-  id INTEGER PRIMARY KEY,
-  town TEXT NOT NULL,
-  budget INT CHECK (budget > 0)
-);
-INSERT INTO shortlist(town, budget)
-SELECT town, round(avg(price)) FROM sales
-WHERE month >= '2026-01' AND flat_type = '4 ROOM'
-GROUP BY town ORDER BY 2 LIMIT 5;
-SELECT * FROM shortlist;`,
-  },
-  {
-    title: "The schema itself",
-    sql: `SELECT type, name, tbl_name, sql FROM sqlite_schema;`,
-  },
-];
+// ------------------------------------------------------------ storage
+
+const DRAFTS_KEY = "littlesql.drafts";
+const DB_KEY = "littlesql.db";
+const OLD_SQL_KEY = "littlesql.sql"; // before drafts were kept per database
+
+function load(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+function save(key, value) {
+  try { localStorage.setItem(key, value); } catch (_) { /* private mode or full */ }
+}
+
+let drafts = {};
+try { drafts = JSON.parse(load(DRAFTS_KEY) || "{}") || {}; } catch (_) { drafts = {}; }
+if (typeof drafts !== "object" || Array.isArray(drafts)) drafts = {};
+if (!drafts.hdb && load(OLD_SQL_KEY)) drafts.hdb = load(OLD_SQL_KEY);
+let history = parseHistory(load(HISTORY_KEY));
 
 // ------------------------------------------------------------ worker
 
@@ -148,7 +47,9 @@ worker.onmessage = (ev) => {
   if (p) p(ev.data);
 };
 worker.onerror = (ev) => {
-  showError(`The engine could not start: ${ev.message || "unknown error"}. This page needs a browser with WebAssembly and module workers.`);
+  showError(`The engine could not start: ${ev.message || "unknown error"}.`, {
+    hint: "This page needs a browser with WebAssembly and module workers (any current Chrome, Edge, Firefox or Safari).",
+  });
 };
 function call(msg) {
   return new Promise((resolve) => {
@@ -163,46 +64,241 @@ function call(msg) {
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
     if (k === "class") e.className = v;
     else if (k === "text") e.textContent = v;
-    else e.setAttribute(k, v);
+    else e.setAttribute(k, v === true ? "" : v);
   }
   for (const c of children) if (c != null) e.append(c);
   return e;
 }
 
-function fmtInt(n) {
-  return Number(n).toLocaleString("en");
+const fmtInt = (n) => Number(n).toLocaleString("en");
+const quoteName = (name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`);
+
+function flash(button, text) {
+  const label = button.textContent;
+  button.textContent = text;
+  setTimeout(() => { button.textContent = label; }, 1500);
 }
 
-function showError(msg) {
-  const e = $("#error");
-  e.textContent = msg;
-  e.hidden = !msg;
+async function copyText(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    flash(button, "Copied");
+  } catch (_) {
+    flash(button, "Copy failed");
+  }
 }
 
-// Draw plan lines as the same tree sqlite3 prints.
-function planText(lines) {
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ------------------------------------------------------------ editor
+
+// Replace the editor's text with `next` as one edit, so Ctrl+Z undoes it,
+// then select [start, end).
+function applyText(next, start, end) {
+  const old = sqlBox.value;
+  let p = 0;
+  while (p < old.length && p < next.length && old[p] === next[p]) p++;
+  let s = 0;
+  while (s < old.length - p && s < next.length - p && old[old.length - 1 - s] === next[next.length - 1 - s]) s++;
+  const insert = next.slice(p, next.length - s);
+  sqlBox.focus();
+  sqlBox.setSelectionRange(p, old.length - s);
+  let done = false;
+  if (document.execCommand) {
+    done = insert ? document.execCommand("insertText", false, insert)
+      : p < old.length - s ? document.execCommand("delete") : true;
+  }
+  if (!done || sqlBox.value !== next) {
+    sqlBox.value = next; // fallback: loses the undo step, keeps the text right
+  }
+  sqlBox.setSelectionRange(start, end);
+  editorChanged();
+}
+
+function setEditor(text) {
+  sqlBox.value = text;
+  sqlBox.setSelectionRange(0, 0);
+  sqlBox.scrollTop = 0;
+  editorChanged();
+}
+
+function insertAtCursor(text) {
+  const { selectionStart: a, selectionEnd: b, value } = sqlBox;
+  const before = value.slice(0, a);
+  const pad = before && !/[\s(,.]$/.test(before) ? " " : "";
+  const piece = pad + text;
+  applyText(value.slice(0, a) + piece + value.slice(b), a + piece.length, a + piece.length);
+}
+
+let errorLine = 0;
+function drawGutter() {
+  const lines = sqlBox.value.split("\n").length;
   const out = [];
-  lines.forEach((line, i) => {
-    let prefix = "";
-    for (let d = 0; d < line.depth; d++) {
-      let more = false;
-      for (const l of lines.slice(i + 1)) {
-        if (l.depth < d) break;
-        if (l.depth === d) { more = true; break; }
-      }
-      prefix += more ? "|  " : "   ";
-    }
-    let last = true;
-    for (const l of lines.slice(i + 1)) {
-      if (l.depth < line.depth) break;
-      if (l.depth === line.depth) { last = false; break; }
-    }
-    out.push({ text: prefix + (last ? "`--" : "|--") + line.text, line });
-  });
-  return out;
+  for (let i = 1; i <= lines; i++) out.push(i === errorLine ? `<b>${i}</b>` : String(i));
+  $("#gutter").innerHTML = out.join("\n");
+  $("#gutter").scrollTop = sqlBox.scrollTop;
 }
+
+function drawCursor() {
+  const { line, col } = lineCol(sqlBox.value, sqlBox.selectionStart);
+  const sel = Math.abs(sqlBox.selectionEnd - sqlBox.selectionStart);
+  $("#cursor-pos").textContent = `Line ${line}, column ${col}${sel ? ` · ${plural(sel, "character")} selected` : ""}`;
+}
+
+let draftTimer = 0;
+function editorChanged() {
+  drawGutter();
+  drawCursor();
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    if (!current) return;
+    drafts[current.id] = sqlBox.value;
+    save(DRAFTS_KEY, JSON.stringify(drafts));
+  }, 300);
+}
+
+let historyIndex = -1;
+let draftBeforeHistory = "";
+let tabLeaves = false; // after Esc, Tab moves focus out of the editor
+
+sqlBox.addEventListener("input", () => { historyIndex = -1; editorChanged(); });
+sqlBox.addEventListener("scroll", () => { $("#gutter").scrollTop = sqlBox.scrollTop; });
+for (const ev of ["keyup", "click", "select", "focus"]) sqlBox.addEventListener(ev, drawCursor);
+sqlBox.addEventListener("blur", () => { tabLeaves = false; });
+
+sqlBox.addEventListener("keydown", (ev) => {
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (ev.key === "Escape") { tabLeaves = true; return; }
+  if (ev.key === "Tab" && !mod && !ev.altKey) {
+    if (tabLeaves) return; // let the browser move focus
+    ev.preventDefault();
+    const r = indentLines(sqlBox.value, sqlBox.selectionStart, sqlBox.selectionEnd, ev.shiftKey);
+    applyText(r.text, r.start, r.end);
+    return;
+  }
+  tabLeaves = false;
+  if (mod && ev.key === "Enter") {
+    ev.preventDefault();
+    run(ev.shiftKey ? "statement" : "auto");
+  } else if (mod && (ev.key === "/" || ev.code === "Slash")) {
+    ev.preventDefault();
+    const r = toggleComment(sqlBox.value, sqlBox.selectionStart, sqlBox.selectionEnd);
+    applyText(r.text, r.start, r.end);
+  } else if (ev.altKey && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+    ev.preventDefault();
+    browseHistory(ev.key === "ArrowUp" ? 1 : -1);
+  }
+});
+
+function browseHistory(dir) {
+  const list = history.filter((e) => e.db === current?.id);
+  const usable = list.length ? list : history;
+  if (!usable.length) return setStatus("No queries in your history yet.");
+  if (historyIndex === -1) draftBeforeHistory = sqlBox.value;
+  historyIndex = stepHistory(usable, historyIndex, dir);
+  const text = historyIndex === -1 ? draftBeforeHistory : usable[historyIndex].sql;
+  const keep = historyIndex;
+  applyText(text, text.length, text.length);
+  historyIndex = keep; // applyText's input handling must not reset it
+  setStatus(historyIndex === -1 ? "Back to your draft." : `History ${historyIndex + 1} of ${usable.length}: ${timeAgo(usable[historyIndex].at)}.`);
+}
+
+// Select text in the editor and scroll it into view.
+function revealInEditor(start, end) {
+  sqlBox.focus();
+  sqlBox.setSelectionRange(start, end);
+  const { line } = lineCol(sqlBox.value, start);
+  const lh = parseFloat(getComputedStyle(sqlBox).lineHeight) || 21;
+  const top = (line - 1) * lh;
+  if (top < sqlBox.scrollTop || top > sqlBox.scrollTop + sqlBox.clientHeight - lh * 2) {
+    sqlBox.scrollTop = Math.max(0, top - lh * 2);
+  }
+  drawCursor();
+}
+
+// ------------------------------------------------------------ status and errors
+
+function setStatus(text, tone = "") {
+  const s = $("#status");
+  s.textContent = text;
+  s.className = `status ${tone}`.trim();
+}
+
+let errorTarget = null; // { start, end } in the editor, for "Show in editor"
+let errorFix = null; // { start, end, right, scope }
+
+function showError(message, { hint = "", target = null, fix = null } = {}) {
+  const box = $("#error");
+  box.hidden = !message;
+  $("#error-message").textContent = message || "";
+  $("#error-hint").textContent = hint;
+  $("#error-hint").hidden = !hint;
+  errorTarget = target;
+  errorFix = fix;
+  $("#error-show").hidden = !target;
+  $("#error-fix").hidden = !fix;
+  if (fix) $("#error-fix").textContent = `Use ${fix.right} and run again`;
+  errorLine = target ? lineCol(sqlBox.value, target.start).line : 0;
+  drawGutter();
+}
+
+$("#error-show").addEventListener("click", () => {
+  if (errorTarget) revealInEditor(errorTarget.start, errorTarget.end);
+});
+$("#error-fix").addEventListener("click", () => {
+  if (!errorFix) return;
+  const { start, end, right, scope, ranStart, ranEnd } = errorFix;
+  const v = sqlBox.value;
+  applyText(v.slice(0, start) + right + v.slice(end), start, start + right.length);
+  // Run the same thing again: for a selection, select it (with the fix).
+  if (scope === "selection") sqlBox.setSelectionRange(ranStart, ranEnd + right.length - (end - start));
+  run(scope);
+});
+
+// Work out where in the editor an error points, and what to suggest.
+function describeError(message, ran, results) {
+  const ranges = statementRanges(ran.text);
+  let idx = Math.min(results.length, ranges.length - 1);
+  const ctx = { tables: schema.tables, columns: schema.columns, statement: ranges[idx] ? ran.text.slice(ranges[idx].start, ranges[idx].end) : ran.text };
+  let info = explainError(message, ctx);
+  // A parse error stops the whole run before anything executes, so find
+  // the statement that holds the token instead.
+  if (isParseError(message) && info.token) {
+    const found = ranges.findIndex((r) => findWord(ran.text, info.token, r.start, r.end) >= 0);
+    if (found >= 0 && found !== idx) {
+      idx = found;
+      info = explainError(message, { ...ctx, statement: ran.text.slice(ranges[idx].start, ranges[idx].end) });
+    }
+  }
+  const range = ranges[idx];
+  let target = null;
+  let fix = null;
+  const fresh = sqlBox.value === ran.full; // the editor still holds what ran
+  if (range && fresh) {
+    const at = info.token ? findWord(ran.text, info.token, range.start, range.end) : -1;
+    if (at >= 0) {
+      target = { start: ran.offset + at, end: ran.offset + at + info.token.length };
+      if (info.fix && info.fix.wrong === info.token) {
+        fix = { ...target, right: info.fix.right, scope: ran.scope, ranStart: ran.offset, ranEnd: ran.offset + ran.text.length };
+      }
+    } else {
+      target = { start: ran.offset + range.start, end: ran.offset + range.end };
+    }
+  }
+  return { idx, count: ranges.length, hint: info.hint, target, fix };
+}
+
+// ------------------------------------------------------------ results
 
 function renderPlan(lines) {
   const pre = el("pre", { class: "plan" });
@@ -217,77 +313,79 @@ function renderPlan(lines) {
   return pre;
 }
 
-// A column whose values are all numbers (or NULL) is right-aligned,
-// heading included.
-function numericColumns(r) {
-  return r.columns.map((_, i) => {
-    let any = false;
-    for (const row of r.rows) {
-      const t = row[i][0];
-      if (t === "i" || t === "r") any = true;
-      else if (t !== "n") return false;
-    }
-    return any;
-  });
-}
-
-function csvOf(r) {
-  const q = (v) => (/[",\n\r]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
-  const lines = [r.columns.map(q).join(",")];
-  for (const row of r.rows) lines.push(row.map(([t, v]) => (t === "n" ? "" : q(v))).join(","));
-  return lines.join("\n") + "\n";
-}
-
-async function copyText(text, button) {
-  const label = button.textContent;
-  try {
-    await navigator.clipboard.writeText(text);
-    button.textContent = "Copied";
-  } catch (_) {
-    button.textContent = "Copy failed";
-  }
-  setTimeout(() => { button.textContent = label; }, 1500);
-}
-
 function renderTable(r) {
-  const table = el("table", { class: "grid" });
-  const head = el("tr");
   const nums = numericColumns(r);
-  r.columns.forEach((c, i) => head.append(el("th", { text: c, scope: "col", class: nums[i] ? "num" : "" })));
-  table.append(el("thead", {}, head));
+  const table = el("table", { class: "grid" });
+  const head = el("tr", {}, el("th", { class: "rownum", scope: "col", "aria-label": "Row number", text: "#" }));
   const body = el("tbody");
-  for (const row of r.rows) {
-    const tr = el("tr");
-    for (const [t, text] of row) tr.append(el("td", { class: t, text, title: text.length > 40 ? text : "" }));
-    body.append(tr);
-  }
-  table.append(body);
+  let sort = { col: -1, desc: false };
+
+  const fill = () => {
+    const rows = sort.col < 0 ? r.rows : sortRows(r.rows, sort.col, sort.desc);
+    body.replaceChildren();
+    if (!rows.length) {
+      body.append(el("tr", {}, el("td", { class: "empty", colspan: String(r.columns.length + 1), text: "No rows" })));
+      return;
+    }
+    rows.forEach((row, n) => {
+      const tr = el("tr", {}, el("td", { class: "rownum", text: String(n + 1) }));
+      for (const [t, text] of row) tr.append(el("td", { class: t, text, title: text.length > 40 ? text : null }));
+      body.append(tr);
+    });
+  };
+
+  r.columns.forEach((c, i) => {
+    const btn = el("button", { class: "sort", type: "button", title: r.rows.length < r.rowCount ? `Sort the ${fmtInt(r.rows.length)} rows shown` : "Sort by this column" },
+      el("span", { text: c }), el("span", { class: "arrow", "aria-hidden": "true" }));
+    const th = el("th", { scope: "col", class: nums[i] ? "num" : null }, btn);
+    btn.addEventListener("click", () => {
+      // ascending, descending, then back to the query's own order
+      if (sort.col !== i) sort = { col: i, desc: false };
+      else if (!sort.desc) sort = { col: i, desc: true };
+      else sort = { col: -1, desc: false };
+      for (const other of head.querySelectorAll("th[aria-sort]")) other.removeAttribute("aria-sort");
+      if (sort.col === i) th.setAttribute("aria-sort", sort.desc ? "descending" : "ascending");
+      fill();
+    });
+    head.append(th);
+  });
+  table.append(el("thead", {}, head), body);
+  fill();
+  // A click on a long value shows all of it (and another hides it again).
+  body.addEventListener("click", (ev) => {
+    const td = ev.target.closest("td");
+    if (td && !td.classList.contains("rownum") && !getSelection().toString()) td.classList.toggle("open");
+  });
   return el("div", { class: "table-wrap" }, table);
 }
 
-function renderResult(r) {
-  const box = el("div", { class: "result" });
-  const shown = r.rows.length < r.rowCount ? ` (showing the first ${fmtInt(r.rows.length)})` : "";
-  const what = r.columns.length
-    ? `${fmtInt(r.rowCount)} row${r.rowCount === 1 ? "" : "s"}${shown}`
-    : r.changes ? `${fmtInt(r.changes)} row(s) changed` : "Done";
-  // The database is in memory, so page reads are only counted when the
-  // page cache had to load a page; zero says nothing, so it is not shown.
-  const reads = r.pageReads
-    ? [el("span", { class: "muted", text: `${fmtInt(r.pageReads)} page${r.pageReads === 1 ? "" : "s"} read` })]
-    : [];
-  const copy = [];
+function renderResult(r, index, total) {
+  const box = el("article", { class: "result" });
+  const shown = r.rows.length < r.rowCount ? ` · showing the first ${fmtInt(r.rows.length)}` : "";
+  const what = r.columns.length && !r.explain
+    ? `${plural(r.rowCount, "row")}${shown}`
+    : r.explain ? "Query plan"
+      : r.changes ? `${plural(r.changes, "row")} changed` : "Done";
+  const actions = el("div", { class: "result-actions" });
   if (r.columns.length && r.rows.length && !r.explain) {
-    const b = el("button", { class: "copy", type: "button", text: "Copy CSV", title: "Copy these rows as CSV" });
-    b.addEventListener("click", () => copyText(csvOf(r), b));
-    copy.push(b);
+    const copy = el("button", { class: "ghost small", type: "button", text: "Copy CSV", title: "Copy these rows as CSV" });
+    copy.addEventListener("click", () => copyText(csvOf(r), copy));
+    const dl = el("button", { class: "ghost small", type: "button", text: "Download CSV", title: "Save these rows as a CSV file" });
+    dl.addEventListener("click", () => downloadBlob(new Blob([csvOf(r)], { type: "text/csv" }), `${fileStem(current?.label)}-result-${index + 1}.csv`));
+    actions.append(copy, dl);
   }
-  box.append(el("div", { class: "result-head" },
+  const head = el("header", { class: "result-head" },
+    total > 1 ? el("span", { class: "badge", text: `${index + 1}` }) : null,
     el("strong", { text: what }),
-    ...reads,
-    el("code", { text: r.sql.replace(/\s+/g, " "), title: r.sql }),
-    ...copy));
-  if (r.plan.length) box.append(renderPlan(r.plan));
+    el("code", { class: "result-sql", text: r.sql.replace(/\s+/g, " "), title: r.sql }),
+    actions);
+  box.append(head);
+  if (r.plan.length) {
+    const det = el("details", { class: "plan-box", open: r.explain || total === 1 ? true : null },
+      el("summary", { text: `Query plan${r.pageReads ? ` · ${plural(r.pageReads, "page")} read` : ""}` }),
+      renderPlan(r.plan));
+    box.append(det);
+  }
   if (r.columns.length && !r.explain) box.append(renderTable(r));
   return box;
 }
@@ -295,41 +393,86 @@ function renderResult(r) {
 // ------------------------------------------------------------ running
 
 let busy = false;
-const SAVED = "littlesql.sql";
 
-async function run() {
-  if (busy) return;
-  const sql = $("#sql").value;
-  if (!sql.trim()) return;
+// What to run: "all", "selection", "statement" or "auto" (the selection if
+// there is one, else everything).
+function scopeText(scope) {
+  const v = sqlBox.value;
+  const a = sqlBox.selectionStart;
+  const b = sqlBox.selectionEnd;
+  if ((scope === "auto" || scope === "selection") && a !== b) {
+    return { scope: "selection", text: v.slice(Math.min(a, b), Math.max(a, b)), offset: Math.min(a, b) };
+  }
+  if (scope === "statement") {
+    const r = statementAt(v, a);
+    if (r) return { scope, text: v.slice(r.start, r.end), offset: r.start };
+  }
+  return { scope: "all", text: v, offset: 0 };
+}
+
+async function run(scope = "auto") {
+  if (busy || !current) return;
+  const ran = { ...scopeText(scope), full: sqlBox.value };
+  if (!ran.text.trim()) return setStatus("Nothing to run: the editor is empty.");
   busy = true;
   $("#run").disabled = true;
-  $("#run").textContent = "Running…";
-  $("#status").textContent = "Running…";
+  $("#run-current").disabled = true;
+  setStatus("Running…", "busy");
   showError("");
-  try { localStorage.setItem(SAVED, sql); } catch (_) { /* private mode */ }
-  const res = await call({ op: "exec", sql, maxSteps: 50_000_000 });
+  const res = await call({ op: "exec", sql: ran.text, maxSteps: 50_000_000 });
   busy = false;
   $("#run").disabled = false;
-  $("#run").textContent = "Run";
+  $("#run-current").disabled = false;
   const out = $("#results");
   out.replaceChildren();
+
   if (!res.ok) {
-    $("#status").textContent = "";
+    setStatus("");
     showError(res.error);
+    remember(ran.text, { ok: false, error: res.error });
     return;
   }
   const { report, millis } = res;
-  for (const r of report.results) out.append(renderResult(r));
   const n = report.results.length;
-  const time = `${millis < 10 ? millis.toFixed(1) : Math.round(millis)} ms`;
-  $("#status").textContent = report.error
-    ? (n ? `${n} statement${n === 1 ? "" : "s"} ran, then:` : "")
-    : `${n} statement${n === 1 ? "" : "s"} in ${time}`;
-  if (report.error) showError(report.error);
+  report.results.forEach((r, i) => out.append(renderResult(r, i, n)));
+
+  if (report.error) {
+    const where = describeError(report.error, ran, report.results);
+    const which = where.count > 1 ? `Statement ${where.idx + 1} of ${where.count} failed` : "It failed";
+    const before = isParseError(report.error)
+      ? "Nothing ran: the SQL could not be read."
+      : n ? `${plural(n, "statement")} ran, then ${which.toLowerCase()}.` : `${which}.`;
+    setStatus(before, "bad");
+    showError(report.error, where);
+  } else {
+    const time = duration(millis);
+    setStatus(ran.scope === "statement" ? `Ran the statement at the cursor in ${time}.`
+      : ran.scope === "selection" ? `Ran the selection (${plural(n, "statement")}) in ${time}.`
+        : `Ran ${plural(n, "statement")} in ${time}.`, "good");
+  }
+  const last = report.results.at(-1);
+  remember(ran.text, {
+    ok: !report.error,
+    error: report.error || null,
+    rows: last && last.columns.length ? last.rowCount : null,
+    ms: Math.round(millis * 10) / 10,
+  });
   if (report.results.some((r) => r.changes || /^\s*(create|drop|alter)\b/i.test(r.sql))) refreshSchema();
 }
 
-// ------------------------------------------------------------ databases
+function remember(sql, info) {
+  history = addEntry(history, { sql, db: current.id, at: Date.now(), ...info });
+  historyIndex = -1;
+  save(HISTORY_KEY, JSON.stringify(history));
+  drawHistory();
+}
+
+$("#run").addEventListener("click", () => run("auto"));
+$("#run-current").addEventListener("click", () => run("statement"));
+
+// ------------------------------------------------------------ schema
+
+const schema = { tables: [], columns: [], objects: [] };
 
 async function exec(sql) {
   const res = await call({ op: "exec", sql, maxSteps: 0 });
@@ -338,110 +481,323 @@ async function exec(sql) {
   return res.report.results;
 }
 
+const q = (name) => `"${name.replaceAll('"', '""')}"`;
+
 async function refreshSchema() {
-  const box = $("#schema");
-  box.replaceChildren();
-  let objects;
+  let objects = [];
   try {
-    [objects] = await exec("SELECT type, name, tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type = 'index', type DESC, name");
+    const [res] = await exec("SELECT type, name, tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type = 'view', name");
+    const rows = res.rows.map((r) => r.map((c) => c[1]));
+    for (const [type, name] of rows.filter((r) => r[0] === "table" || r[0] === "view")) {
+      const obj = { type, name, columns: [], indexes: rows.filter((r) => r[0] === "index" && r[2] === name).map((r) => r[1]), rows: null };
+      try {
+        const [info] = await exec(`PRAGMA table_info(${q(name)})`);
+        obj.columns = info.rows.map((c) => ({ name: c[1][1], type: c[2][1], notNull: c[3][1] === "1", pk: c[5][1] !== "0" }));
+        if (!obj.columns.length) {
+          // table_info has nothing for a view: read its column names instead.
+          const [cols] = await exec(`SELECT * FROM ${q(name)} LIMIT 0`);
+          obj.columns = cols.columns.map((c) => ({ name: c, type: "", notNull: false, pk: false }));
+        }
+      } catch (_) { /* a view over a missing table, say */ }
+      if (type === "table") {
+        try {
+          const [count] = await exec(`SELECT count(*) FROM ${q(name)}`);
+          obj.rows = Number(count.rows[0][0][1]);
+        } catch (_) { /* leave it out */ }
+      }
+      objects.push(obj);
+    }
   } catch (e) {
-    box.append(el("p", { class: "muted", text: String(e.message) }));
+    objects = [];
+    $("#schema").replaceChildren(el("li", { class: "muted small", text: String(e.message) }));
+  }
+  schema.objects = objects;
+  schema.tables = objects.map((o) => o.name);
+  schema.columns = [...new Set(objects.flatMap((o) => o.columns.map((c) => c.name)))];
+  drawSchema();
+}
+
+const expanded = new Set();
+
+function drawSchema() {
+  const box = $("#schema");
+  const filter = $("#schema-filter").value.trim().toLowerCase();
+  box.replaceChildren();
+  if (!schema.objects.length) {
+    box.append(el("li", { class: "muted small empty-note", text: "No tables yet. Try the first example, or CREATE TABLE." }));
     return;
   }
-  const rows = objects.rows.map((r) => r.map((c) => c[1]));
-  if (!rows.length) box.append(el("p", { class: "muted", text: "No tables yet." }));
-  for (const [type, name] of rows.filter((r) => r[0] !== "index")) {
-    const det = el("details", {}, el("summary", {}, name, el("span", { class: "kind", text: type })));
-    const peek = el("button", { class: "peek", type: "button", text: "▶", title: `Query ${name}`, "aria-label": `Query ${name}` });
-    peek.addEventListener("click", () => {
-      $("#sql").value = `SELECT * FROM "${name.replaceAll('"', '""')}" LIMIT 100;`;
-      run();
-    });
-    const ul = el("ul");
-    try {
-      const [info] = await exec(`PRAGMA table_info("${name.replaceAll('"', '""')}")`);
-      for (const c of info.rows) {
-        const col = c[1][1], ty = c[2][1], pk = c[5][1] !== "0";
-        ul.append(el("li", {}, col, " ", el("span", { text: `${ty}${pk ? " PK" : ""}` })));
-      }
-    } catch (_) { /* views over missing tables etc. */ }
-    for (const [, ix] of rows.filter((r) => r[0] === "index" && r[2] === name)) {
-      ul.append(el("li", { class: "ix", text: `index ${ix}` }));
+  let shown = 0;
+  for (const o of schema.objects) {
+    const nameHit = !filter || o.name.toLowerCase().includes(filter);
+    const colHits = filter ? o.columns.filter((c) => c.name.toLowerCase().includes(filter)) : [];
+    if (!nameHit && !colHits.length) continue;
+    shown++;
+    const open = expanded.has(o.name) || (filter && colHits.length > 0);
+    const id = `cols-${shown}`;
+    const toggle = el("button", { class: "obj-toggle", type: "button", "aria-expanded": String(!!open), "aria-controls": id },
+      el("span", { class: "caret", "aria-hidden": "true" }),
+      el("span", { class: "obj-name", text: o.name }),
+      el("span", { class: `kind ${o.type}`, text: o.type }),
+      o.rows != null ? el("span", { class: "rows", text: fmtInt(o.rows), title: `${plural(o.rows, "row")}` }) : null);
+    const peek = el("button", { class: "peek", type: "button", title: `Show the first 100 rows of ${o.name}`, "aria-label": `Show the first 100 rows of ${o.name}`, text: "▶" });
+    const cols = el("ul", { class: "cols", id, hidden: open ? null : true });
+    for (const c of o.columns) {
+      const hit = filter && c.name.toLowerCase().includes(filter);
+      const flags = [c.pk ? "PK" : "", c.notNull && !c.pk ? "not null" : ""].filter(Boolean).join(" · ");
+      const btn = el("button", { class: `col${hit ? " hit" : ""}`, type: "button", title: `Type ${c.name} into the editor` },
+        el("span", { class: "col-name", text: c.name }),
+        el("span", { class: "col-type", text: [c.type, flags].filter(Boolean).join(" · ") }));
+      btn.addEventListener("click", () => insertAtCursor(quoteName(c.name)));
+      cols.append(el("li", {}, btn));
     }
-    det.append(ul);
-    box.append(el("div", { class: "obj" }, det, peek));
+    for (const ix of o.indexes) cols.append(el("li", { class: "ix", text: `index ${ix}` }));
+    toggle.addEventListener("click", () => {
+      const now = cols.hidden;
+      cols.hidden = !now;
+      toggle.setAttribute("aria-expanded", String(now));
+      if (now) expanded.add(o.name); else expanded.delete(o.name);
+    });
+    peek.addEventListener("click", () => {
+      setEditor(`SELECT * FROM ${quoteName(o.name)} LIMIT 100;`);
+      run("all");
+    });
+    box.append(el("li", { class: "obj" }, el("div", { class: "obj-head" }, toggle, peek), cols));
+  }
+  if (!shown) box.append(el("li", { class: "muted small empty-note", text: `Nothing matches “${filter}”.` }));
+}
+
+$("#schema-filter").addEventListener("input", drawSchema);
+
+// ------------------------------------------------------------ history
+
+function drawHistory() {
+  const box = $("#history");
+  const list = searchHistory(history, $("#history-filter").value);
+  $("#history-count").textContent = history.length ? String(history.length) : "";
+  $("#history-clear").hidden = !history.length;
+  box.replaceChildren();
+  if (!history.length) {
+    box.append(el("li", { class: "muted small empty-note", text: "Queries you run show up here." }));
+    return;
+  }
+  if (!list.length) {
+    box.append(el("li", { class: "muted small empty-note", text: "No query in your history matches that." }));
+    return;
+  }
+  const now = Date.now();
+  for (const e of list.slice(0, 100)) {
+    const db = sampleById(e.db)?.title || (e.db === "file" ? "Your file" : e.db);
+    const result = e.ok ? (e.rows != null ? plural(e.rows, "row") : "done") : "error";
+    const btn = el("button", { class: "h-item", type: "button", title: `Put this query in the editor\n\n${e.sql}` },
+      el("code", { class: "h-sql", text: e.sql }),
+      el("span", { class: "h-meta" },
+        el("span", { class: `dot ${e.ok ? "ok" : "bad"}`, "aria-hidden": "true" }),
+        el("span", { text: `${result} · ${db} · ${timeAgo(e.at, now)}` })));
+    btn.addEventListener("click", () => {
+      setEditor(e.sql);
+      setStatus(e.db === current?.id ? "Loaded from your history. Ctrl+Enter runs it." : `Loaded from your history; it was run on ${db}.`);
+      sqlBox.focus();
+    });
+    box.append(el("li", {}, btn));
   }
 }
 
-async function openBytes(bytes, label) {
-  $("#db-status").textContent = "Opening…";
-  const res = await call({ op: "open", bytes });
-  if (!res.ok) {
-    $("#db-status").textContent = "Could not open it.";
-    showError(`${label}: ${res.error}`);
+$("#history-filter").addEventListener("input", drawHistory);
+$("#history-clear").addEventListener("click", () => {
+  if (!confirm(`Delete all ${plural(history.length, "query", "queries")} in your history? This cannot be undone.`)) return;
+  history = [];
+  save(HISTORY_KEY, "[]");
+  drawHistory();
+});
+
+// Sidebar tabs (Schema / History).
+const sideTabs = [...document.querySelectorAll(".side-tab")];
+function showSide(name, focus = false) {
+  for (const t of sideTabs) {
+    const on = t.dataset.side === name;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+    $(`#side-${t.dataset.side}`).hidden = !on;
+    if (on && focus) t.focus();
+  }
+}
+for (const t of sideTabs) {
+  t.addEventListener("click", () => showSide(t.dataset.side));
+  t.addEventListener("keydown", (ev) => {
+    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+    ev.preventDefault();
+    const i = sideTabs.indexOf(t);
+    showSide(sideTabs[(i + 1) % sideTabs.length].dataset.side, true);
+  });
+}
+
+// On a phone the schema and history fold away under one button.
+const narrow = matchMedia("(max-width: 760px)");
+function setSideOpen(open) {
+  $("#side-panels").classList.toggle("folded", !open);
+  $("#side-toggle").setAttribute("aria-expanded", String(open));
+}
+$("#side-toggle").addEventListener("click", () => setSideOpen($("#side-panels").classList.contains("folded")));
+setSideOpen(!narrow.matches);
+narrow.addEventListener?.("change", (ev) => setSideOpen(!ev.matches));
+
+// ------------------------------------------------------------ databases
+
+let current = null; // { id, label, bytes, setup, examples }
+
+function fillDatabaseMenu() {
+  const menu = $("#db-select");
+  const samples = el("optgroup", { label: "Sample databases" });
+  for (const s of SAMPLES) samples.append(el("option", { value: s.id, text: s.real ? `${s.title} (real data)` : s.title }));
+  const own = el("optgroup", { label: "Your own" }, el("option", { value: "file", text: "Open a SQLite file…" }));
+  menu.append(samples, own);
+}
+
+function fillExamples(examples) {
+  const menu = $("#examples");
+  menu.replaceChildren(el("option", { value: "", text: `Examples (${examples.length})` }));
+  examples.forEach((ex, i) => menu.append(el("option", { value: String(i), text: ex.title })));
+  menu.value = "";
+}
+
+async function openDatabase(db, { runNow = true } = {}) {
+  if (current) {
+    drafts[current.id] = sqlBox.value;
+    save(DRAFTS_KEY, JSON.stringify(drafts));
+  }
+  setStatus("");
+  showError("");
+  $("#results").replaceChildren();
+  $("#db-status").textContent = db.file ? "Downloading…" : "Building…";
+  $("#db-select").value = db.id;
+  $("#db-blurb").textContent = db.blurb || "";
+  let bytes = db.bytes || null;
+  try {
+    if (db.file && !bytes) {
+      const resp = await fetch(db.file);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      bytes = new Uint8Array(await resp.arrayBuffer());
+    }
+  } catch (e) {
+    showError(`${db.title} could not be downloaded (${e.message || e}).`, { hint: "Check your connection and pick it again." });
+    $("#db-status").textContent = current ? `Still on ${current.label}.` : "Nothing is open.";
+    if (current) $("#db-select").value = current.id;
     return false;
   }
-  showError("");
-  $("#db-status").textContent = bytes ? `${label} — ${(bytes.length / 1048576).toFixed(1)} MB` : label;
+  $("#db-status").textContent = "Opening…";
+  const res = await call({ op: "open", bytes, setup: db.setup || "" });
+  if (!res.ok) {
+    $("#db-status").textContent = "Could not open it.";
+    showError(`${db.title}: ${res.error}`, { hint: db.id === "file" ? "Is it a SQLite database file? Little SQL names any feature it does not support yet." : "" });
+    if (current) {
+      // Put the engine back on the database that was open before.
+      $("#db-select").value = current.id;
+      await call({ op: "open", bytes: current.bytes, setup: current.setup });
+      $("#db-status").textContent = `Still on ${current.label}.`;
+    }
+    return false;
+  }
+  if (current?.id !== db.id) {
+    $("#schema-filter").value = "";
+    expanded.clear();
+  }
+  current = { id: db.id, label: db.title, bytes, setup: db.setup || "", file: db.file, examples: db.examples, blurb: db.blurb };
+  if (db.id !== "file") save(DB_KEY, db.id);
+  const size = !bytes ? "" : bytes.length < 1048576 ? ` · ${Math.max(1, Math.round(bytes.length / 1024))} KB` : ` · ${(bytes.length / 1048576).toFixed(1)} MB`;
+  $("#db-status").textContent = db.id === "file" ? `${db.title}${size}` : `Ready${size}`;
+  fillExamples(db.examples);
   await refreshSchema();
+  const draft = drafts[db.id];
+  setEditor(draft && draft.trim() ? draft : db.examples[0]?.sql || "");
+  setStatus(`${db.title} is open.`);
+  if (runNow && isReadOnly(sqlBox.value)) run("all");
   return true;
 }
 
-async function openDemo() {
-  $("#db-status").textContent = "Downloading the demo database…";
-  try {
-    const resp = await fetch("demo.db");
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    await openBytes(bytes, "HDB resale prices");
-  } catch (e) {
-    $("#db-status").textContent = "The demo database could not be loaded.";
-    showError(String(e.message || e));
-  }
-}
-
-$("#db-select").addEventListener("change", async (ev) => {
+$("#db-select").addEventListener("change", (ev) => {
   const v = ev.target.value;
-  if (v === "demo") openDemo();
-  else if (v === "empty") openBytes(null, "Empty in-memory database");
-  else $("#file-input").click();
+  if (v === "file") {
+    if (current) $("#db-select").value = current.id; // until a file is picked
+    $("#file-input").click();
+    return;
+  }
+  const s = sampleById(v);
+  if (s) openDatabase(s);
 });
 
 $("#file-input").addEventListener("change", async (ev) => {
   const f = ev.target.files[0];
+  ev.target.value = "";
   if (!f) return;
   const bytes = new Uint8Array(await f.arrayBuffer());
-  await openBytes(bytes, f.name);
-  ev.target.value = "";
+  const ok = await openDatabase({ id: "file", title: f.name, bytes, blurb: "Your own file. It is read here in your browser and never uploaded.", examples: FILE_EXAMPLES }, { runNow: false });
+  if (ok) {
+    const menu = $("#db-select");
+    menu.querySelector('option[value="file"]').textContent = f.name;
+    menu.value = "file";
+  }
 });
 
 $("#download").addEventListener("click", async () => {
   const res = await call({ op: "export" });
   if (!res.ok) return showError(res.error);
-  const url = URL.createObjectURL(new Blob([res.bytes], { type: "application/vnd.sqlite3" }));
-  const a = el("a", { href: url, download: "littlesql.db" });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([res.bytes], { type: "application/vnd.sqlite3" }), `${fileStem(current?.label)}.db`);
 });
 
-// ------------------------------------------------------------ editor
+$("#reset").addEventListener("click", () => {
+  if (!current) return;
+  if (!confirm(`Open ${current.label} fresh? Changes you made to it in this page are thrown away (your query and history stay).`)) return;
+  const keep = sqlBox.value;
+  openDatabase({ ...current, title: current.label }, { runNow: false }).then((ok) => {
+    if (ok) { setEditor(keep); setStatus(`${current.label} is back to how it was.`); }
+  });
+});
 
-for (const [i, ex] of EXAMPLES.entries()) {
-  $("#examples").append(el("option", { value: String(i), text: ex.title }));
-}
 $("#examples").addEventListener("change", (ev) => {
-  $("#sql").value = EXAMPLES[Number(ev.target.value)].sql;
-  run();
+  const i = ev.target.value;
+  if (i === "" || !current) return;
+  const ex = current.examples[Number(i)];
+  setEditor(ex.sql);
+  ev.target.value = "";
+  run("all");
 });
-$("#run").addEventListener("click", run);
-$("#sql").addEventListener("keydown", (ev) => {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+
+// ------------------------------------------------------------ shortcuts
+
+const dialog = $("#shortcuts");
+function openShortcuts() {
+  if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
+}
+$("#shortcuts-open").addEventListener("click", openShortcuts);
+$("#shortcuts-close").addEventListener("click", () => dialog.close?.());
+dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); });
+
+document.addEventListener("keydown", (ev) => {
+  const typing = ev.target.closest?.("input, textarea, select, [contenteditable]");
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (!typing && ev.key === "?" && !mod) {
     ev.preventDefault();
-    run();
+    openShortcuts();
+  } else if (mod && ev.key.toLowerCase() === "k" && !ev.shiftKey && !ev.altKey) {
+    ev.preventDefault();
+    showPage("query");
+    setSideOpen(true);
+    showSide("schema");
+    $("#schema-filter").focus();
+    $("#schema-filter").select();
+  } else if (mod && ev.key === "Enter" && !typing && $("#page-query").classList.contains("active")) {
+    ev.preventDefault();
+    run(ev.shiftKey ? "statement" : "auto");
   }
 });
+
+if (isMac) {
+  $("#run-keys").textContent = "⌘ ↵";
+  for (const k of dialog.querySelectorAll("kbd")) if (k.textContent === "Ctrl") k.textContent = "⌘";
+  $("#editor-help").textContent = `${MOD}+Enter runs · ${MOD}+Shift+Enter runs the statement at the cursor · ? lists every shortcut`;
+}
 
 // ------------------------------------------------------------ pages
 
@@ -460,7 +816,7 @@ function showPage(name, focus = false) {
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
     showPage(tab.dataset.page);
-    history.replaceState(null, "", tab.dataset.page === "query" ? location.pathname : `#${tab.dataset.page}`);
+    history_replace(tab.dataset.page);
   });
   // Arrow keys move between tabs, as in other tab lists.
   tab.addEventListener("keydown", (ev) => {
@@ -472,6 +828,9 @@ for (const tab of tabs) {
     next.click();
     next.focus();
   });
+}
+function history_replace(page) {
+  window.history.replaceState(null, "", page === "query" ? location.pathname : `#${page}`);
 }
 showPage(location.hash.slice(1));
 
@@ -494,7 +853,7 @@ function rateTable(suite) {
   for (const c of suite.categories) body.append(row(c));
   body.append(row({ name: "Total", files: suite.files, ...suite.total }, "total"));
   table.append(body);
-  return table;
+  return el("div", { class: "rates-wrap" }, table);
 }
 
 const SUITE_NOTES = {
@@ -514,11 +873,10 @@ async function loadTests() {
       `Measured against ${data.reference} on ${data.date}. Any error, crash, timeout or unsupported feature counts as a failure; rates are rounded down. ` +
       `In read mode the real sqlite3 runs each file's CREATE and INSERT statements, and those are never counted as passes; in native mode Little SQL runs everything itself.`;
     for (const s of data.suites) {
-      const name = s.mode === "native" || s.suite === "differential" ? s.suite : s.suite;
-      const title = `${s.suite}${s.suite === "differential" ? "" : `, ${s.mode} mode`}`;
+      const title = s.suite === "differential" ? "Differential tests" : `${s.suite}, ${s.mode} mode`;
       box.append(el("div", { class: "suite" },
-        el("h3", { text: title === "differential" ? "Differential tests" : title }),
-        el("p", { class: "muted", text: SUITE_NOTES[name] || "" }),
+        el("h3", { text: title }),
+        el("p", { class: "muted", text: SUITE_NOTES[s.suite] || "" }),
         rateTable(s)));
     }
   } catch (e) {
@@ -528,9 +886,7 @@ async function loadTests() {
 
 // ------------------------------------------------------------ start
 
-let saved = null;
-try { saved = localStorage.getItem(SAVED); } catch (_) { /* private mode */ }
-$("#sql").value = saved || EXAMPLES[0].sql;
-if (matchMedia("(max-width: 760px)").matches) $("#schema-box").open = false;
+fillDatabaseMenu();
+drawHistory();
 loadTests();
-openDemo().then(() => run());
+openDatabase(sampleById(load(DB_KEY)) || SAMPLES[0]);

@@ -5,55 +5,91 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Little SQL playground</title>
 <meta name="description" content="A SQL engine written from scratch in Rust, running in your browser on real SQLite files.">
+<meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
+<header class="topbar">
   <div class="brand">
-    <h1>Little SQL</h1>
-    <p>A SQL engine written from scratch in Rust, compiled to WebAssembly. It reads real SQLite files; everything runs in your browser.</p>
+    <h1><span class="mark" aria-hidden="true"></span>Little SQL</h1>
+    <p class="tagline">A SQL engine written from scratch in Rust, compiled to WebAssembly. It reads real SQLite files; everything runs in your browser.</p>
   </div>
   <nav role="tablist" aria-label="Pages">
     <button class="tab active" role="tab" id="tab-query" aria-controls="page-query" aria-selected="true" data-page="query">Query</button>
     <button class="tab" role="tab" id="tab-tests" aria-controls="page-tests" aria-selected="false" tabindex="-1" data-page="tests">Test results</button>
     <button class="tab" role="tab" id="tab-about" aria-controls="page-about" aria-selected="false" tabindex="-1" data-page="about">About</button>
   </nav>
+  <button id="shortcuts-open" class="icon-btn" type="button" aria-haspopup="dialog" title="Keyboard shortcuts (?)">
+    <span aria-hidden="true">⌨</span><span class="sr-only">Keyboard shortcuts</span>
+  </button>
 </header>
 
 <main>
 <section id="page-query" class="page active" role="tabpanel" aria-labelledby="tab-query">
-  <aside id="sidebar">
-    <div class="db-picker">
-      <label for="db-select">Database</label>
-      <select id="db-select">
-        <option value="demo">HDB resale prices (demo)</option>
-        <option value="empty">Empty database</option>
-        <option value="file">Open a file…</option>
-      </select>
+  <aside id="sidebar" aria-label="Database">
+    <div class="db-card">
+      <label for="db-select" class="label">Database</label>
+      <select id="db-select"></select>
       <input type="file" id="file-input" accept=".db,.sqlite,.sqlite3,.db3,application/vnd.sqlite3,application/x-sqlite3" hidden>
-      <p id="db-status" class="muted" aria-live="polite">Loading…</p>
-      <button id="download" class="link" type="button" title="Save the current database, with any changes you made, as a SQLite file">Download this database</button>
+      <p id="db-blurb" class="blurb"></p>
+      <p id="db-status" class="muted small" aria-live="polite">Loading…</p>
+      <div class="db-actions">
+        <button id="download" class="ghost small" type="button" title="Save this database, with any changes you made, as a SQLite file">Download</button>
+        <button id="reset" class="ghost small" type="button" title="Throw away your changes and open this database fresh">Reset</button>
+        <button id="side-toggle" class="ghost small only-narrow" type="button" aria-expanded="false" aria-controls="side-panels">Schema &amp; history</button>
+      </div>
     </div>
-    <details id="schema-box" open>
-      <summary><h2>Schema</h2></summary>
-      <p class="muted schema-hint">Select a name to see its columns; ▶ queries it.</p>
-      <div id="schema" class="schema"></div>
-    </details>
+
+    <div id="side-panels">
+      <div class="side-tabs" role="tablist" aria-label="Sidebar">
+        <button class="side-tab active" role="tab" id="side-tab-schema" aria-controls="side-schema" aria-selected="true" data-side="schema">Schema</button>
+        <button class="side-tab" role="tab" id="side-tab-history" aria-controls="side-history" aria-selected="false" tabindex="-1" data-side="history">History <span id="history-count" class="count"></span></button>
+      </div>
+
+      <div id="side-schema" class="side-panel" role="tabpanel" aria-labelledby="side-tab-schema">
+        <input type="search" id="schema-filter" class="filter" placeholder="Filter tables and columns" aria-label="Filter tables and columns" autocomplete="off">
+        <ul id="schema" class="schema"></ul>
+        <p class="muted small help">Click a column to type its name into the editor. ▶ shows a table's first rows.</p>
+      </div>
+
+      <div id="side-history" class="side-panel" role="tabpanel" aria-labelledby="side-tab-history" hidden>
+        <input type="search" id="history-filter" class="filter" placeholder="Search your queries" aria-label="Search your queries" autocomplete="off">
+        <ol id="history" class="history"></ol>
+        <div class="history-foot">
+          <span class="muted small">Kept in this browser only.</span>
+          <button id="history-clear" class="link small" type="button">Clear history</button>
+        </div>
+      </div>
+    </div>
   </aside>
 
   <div id="workspace">
     <div class="editor-bar">
-      <label for="examples">Examples</label>
-      <select id="examples"></select>
+      <select id="examples" aria-label="Example queries"></select>
       <span class="spacer"></span>
-      <span class="muted hint" id="run-hint">Ctrl+Enter runs</span>
-      <button id="run" class="primary" type="button" aria-describedby="run-hint">Run</button>
+      <button id="run-current" class="ghost" type="button" title="Run only the statement the cursor is in (Ctrl+Shift+Enter)">Run statement</button>
+      <button id="run" class="primary" type="button" title="Run everything, or the selection (Ctrl+Enter)">Run <kbd class="keys" id="run-keys">Ctrl ↵</kbd></button>
     </div>
-    <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="SQL"></textarea>
+
+    <div class="editor">
+      <pre id="gutter" class="gutter" aria-hidden="true">1</pre>
+      <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="SQL" aria-describedby="editor-help"></textarea>
+    </div>
+    <div class="editor-foot">
+      <span id="cursor-pos" class="muted small">Line 1, column 1</span>
+      <span id="editor-help" class="muted small">Ctrl+Enter runs · Ctrl+Shift+Enter runs the statement at the cursor · ? lists every shortcut</span>
+    </div>
 
     <div id="output">
-      <div id="status" class="status muted" aria-live="polite">Starting the engine…</div>
-      <div id="error" class="error" role="alert" hidden></div>
+      <div id="status" class="status" aria-live="polite">Starting the engine…</div>
+      <div id="error" class="error" role="alert" hidden>
+        <p id="error-message" class="error-message"></p>
+        <p id="error-hint" class="error-hint" hidden></p>
+        <div class="error-actions">
+          <button id="error-fix" class="primary small" type="button" hidden></button>
+          <button id="error-show" class="ghost small" type="button" hidden>Show in editor</button>
+        </div>
+      </div>
       <div id="results"></div>
     </div>
   </div>
@@ -70,18 +106,42 @@
 <section id="page-about" class="page" role="tabpanel" aria-labelledby="tab-about">
   <div class="prose">
     <h2>What this is</h2>
-    <p>Little SQL is a small database engine written from scratch: a reader for the SQLite file format, B-tree traversal, a SQL parser, a query planner that uses indexes, and an executor for joins, grouping, ordering, aggregates and subqueries. It has no dependencies. This page runs it as WebAssembly in a web worker.</p>
+    <p>Little SQL is a small database engine written from scratch: a reader and writer for the SQLite file format, B-tree traversal, a SQL parser, a query planner that uses indexes, and an executor for joins, grouping, ordering, aggregates, window functions and subqueries. It has no dependencies. This page runs it as WebAssembly in a web worker.</p>
     <p>Each query shows its <strong>query plan</strong>: which table or index every loop reads, how many times the loop ran and how many rows it visited. The words are SQLite's own (<code>SCAN</code>, <code>SEARCH … USING INDEX</code>), and on the project's planner test set the plans are identical to SQLite's.</p>
     <h2>Your data stays here</h2>
-    <p>A database you open is read in your browser and never uploaded anywhere. Little SQL can open SQLite files of any page size and text encoding; files that use features it does not support yet will say so.</p>
-    <h2>The demo database</h2>
-    <p>Every HDB resale flat transaction in Singapore registered from January 2022 to November 2026: tables <code>resale</code> and <code>towns</code>, and a view <code>sales</code> that joins them.</p>
+    <p>A database you open is read in your browser and never uploaded anywhere. Little SQL can open SQLite files of any page size and text encoding; files that use features it does not support yet will say so. Your query history and drafts are kept in this browser's local storage; "Clear history" removes the history.</p>
+    <h2>The sample databases</h2>
+    <p><strong>HDB resale prices</strong> is real: every HDB resale flat transaction in Singapore registered from January 2022 to November 2026, in tables <code>resale</code> and <code>towns</code>, and a view <code>sales</code> that joins them.</p>
     <p class="credit">Contains information from Resale flat prices based on registration date from Jan-2017 onwards, accessed on 12 November 2026 from <a href="https://data.gov.sg/datasets/d_8b84c4ee58e3cfc0ece0d773c8ca6abc/view">data.gov.sg</a>, which is made available under the terms of the <a href="https://data.gov.sg/open-data-licence">Singapore Open Data Licence version 1.0</a>.</p>
+    <p><strong>Kopitiam orders</strong>, <strong>Library loans</strong> and <strong>School grades</strong> are made up for this page: every name, title and number in them is invented. They are built in your browser when you pick them, so they cost no download.</p>
+    <h2>Keyboard shortcuts</h2>
+    <p>Press <kbd>?</kbd> anywhere outside the editor, or the ⌨ button at the top, for the list.</p>
     <h2>Source</h2>
     <p><a href="https://github.com/vincentwesley/little-sql">github.com/vincentwesley/little-sql</a> — MIT licence.</p>
+    <p class="credit">Made by Vin, <a href="https://vwesley.dev">Vin's Atelier</a>.</p>
   </div>
 </section>
 </main>
+
+<dialog id="shortcuts" aria-labelledby="shortcuts-title">
+  <div class="dialog-head">
+    <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+    <button id="shortcuts-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+  </div>
+  <p class="muted small">On a Mac, use ⌘ where it says Ctrl.</p>
+  <table class="keys-table">
+    <tbody>
+      <tr><td><kbd>Ctrl</kbd> <kbd>Enter</kbd></td><td>Run everything, or only the selected text</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd></td><td>Run the statement the cursor is in</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>/</kbd></td><td>Comment the selected lines out, or back in</td></tr>
+      <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd> <kbd>Tab</kbd></td><td>Indent or outdent (in the editor)</td></tr>
+      <tr><td><kbd>Esc</kbd> then <kbd>Tab</kbd></td><td>Leave the editor with the keyboard</td></tr>
+      <tr><td><kbd>Alt</kbd> <kbd>↑</kbd> / <kbd>Alt</kbd> <kbd>↓</kbd></td><td>Step back and forward through your query history</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>K</kbd></td><td>Filter the schema</td></tr>
+      <tr><td><kbd>?</kbd></td><td>Show this list (outside the editor)</td></tr>
+    </tbody>
+  </table>
+</dialog>
 
 <script type="module" src="app.js"></script>
 </body>

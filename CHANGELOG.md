@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+**Playground** (the engine is unchanged):
+
+- Three made-up sample databases next to the HDB demo: Kopitiam orders,
+  Library loans and School grades, each with its own examples. They are
+  built in the browser from SQL when picked, so they cost no download, and
+  come out the same every time.
+- A schema browser with row counts, indexes and a filter (`Ctrl+K`); a
+  column click types its name into the editor, ▶ shows a table's first rows.
+- Query history kept in the browser's local storage: search it, load an
+  entry, step through it with `Alt+↑` / `Alt+↓`. Drafts are kept per
+  database.
+- Errors say what went wrong in plain words, point at the line, and offer a
+  one-click fix for a likely typo (a misspelled keyword, table, column or
+  function, or a value in double quotes).
+- Results: sortable columns, row numbers, Download CSV next to Copy CSV, a
+  click shows a long value whole; the query plan folds away.
+- Run the selection or just the statement at the cursor; line numbers;
+  `Ctrl+/` comments lines out, `Tab` indents; `?` lists every shortcut.
+- Works at phone width: schema and history fold under one button, the run
+  bar stays in view, touch-sized controls.
+- New acceptance check A5.4: `node --test playground/test/*.test.mjs`.
+
 ## [1.0.0]
 
 The first release: a SQLite-compatible database engine written from
