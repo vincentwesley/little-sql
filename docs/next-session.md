@@ -2,8 +2,8 @@
 
 ## Status
 - Status: In review
-- Updated: 2026-12-16
-- This session: first real-browser check of the playground (headless Chromium, 375px and 1280px, dark and light): queries, results, the error box and the Test results tab all work, no console errors. Fixed the four accessibility problems axe found (run-key hint and line numbers under 4.5:1 contrast, query plan and Test results panel not reachable by keyboard, a blank table header); README screenshot retaken on the new page. Draft PR from `claude/project-thread-f0gl0y` into the playground PR's branch
+- Updated: 2026-12-21
+- This session (21 Dec, manager): added `.devpulse.json` so the DevPulse hub shows a one-line description and a cover picture for this project (the repo has no GitHub description). Earlier: first real-browser check of the playground (headless Chromium, 375px and 1280px, dark and light): queries, results, the error box and the Test results tab all work, no console errors. Fixed the four accessibility problems axe found (run-key hint and line numbers under 4.5:1 contrast, query plan and Test results panel not reachable by keyboard, a blank table header); README screenshot retaken on the new page. Draft PR from `claude/project-thread-f0gl0y` into the playground PR's branch
 - Next step: Vin merges top of the stack down: #4 → #3 → #2 → #1 (Squash and merge), then follows docs/NEEDS-VIN.md (Pages, tag v1.0.0)
 - Waiting on Vin: merge #4 → #3 → #2 → #1 (each lands in a branch that is still open); enable GitHub Pages and run "Publish the playground"; push tag v1.0.0; decide what to do about PR #1's 33 commits authored as "Claude"
 
