@@ -187,7 +187,7 @@ kbd.keys {
   font-size: 0.72rem;
   padding: 0.05rem 0.3rem;
   border-radius: 4px;
-  background: rgb(255 255 255 / 18%);
+  background: rgb(0 0 0 / 16%); /* darkens the button colour: a white tint fell under 4.5:1 in light mode */
   font-weight: 500;
 }
 
@@ -297,8 +297,7 @@ kbd.keys {
   border-right: 1px solid var(--line);
   font: 14px/1.55 var(--mono);
   overflow: hidden;
-  user-select: none;
-  opacity: 0.8;
+  user-select: none; /* no opacity: muted line numbers already sit at 4.5:1, dimmer fell under it */
 }
 .gutter b { color: var(--bad); font-weight: 700; }
 textarea#sql {

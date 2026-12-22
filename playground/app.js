@@ -301,7 +301,7 @@ function describeError(message, ran, results) {
 // ------------------------------------------------------------ results
 
 function renderPlan(lines) {
-  const pre = el("pre", { class: "plan" });
+  const pre = el("pre", { class: "plan", tabindex: "0" }); // scrolls sideways on phones, so keyboard users must reach it
   pre.append("QUERY PLAN\n");
   for (const { text, line } of planText(lines)) {
     pre.append(text);
@@ -840,7 +840,7 @@ function rateTable(suite) {
   const table = el("table", { class: "rates" });
   table.append(el("thead", {}, el("tr", {},
     el("th", { text: "Feature" }), el("th", { text: "Files" }), el("th", { text: "Passed" }),
-    el("th", { text: "Failed" }), el("th", { text: "Rate" }), el("th", { text: "" }))));
+    el("th", { text: "Failed" }), el("th", { text: "Rate" }), el("th", {}, el("span", { class: "sr-only", text: "Rate bar" })))));
   const body = el("tbody");
   const row = (c, cls) => {
     const bar = el("div", { class: c.fail ? "bar bad" : "bar" }, el("span"));
