@@ -119,10 +119,14 @@ the database as SQL text, byte for byte as sqlite3 does; `.tables`,
 ## The playground
 
 The engine also runs in the browser, compiled to WebAssembly: open the demo
-database (every HDB resale flat sale in Singapore since 2022) or any SQLite
-file of your own, run queries, see each query's plan with how many rows
-every loop visited, and see the test pass rate by feature. The file you open
-never leaves your browser.
+database (every HDB resale flat sale in Singapore since 2022), one of three
+made-up sample databases (a kopitiam's orders, a library's loans, a school's
+grades; built in the browser, no download) or any SQLite file of your own,
+run queries, see each query's plan with how many rows every loop visited,
+and see the test pass rate by feature. A schema browser, a query history
+kept in your browser, plain-language hints for errors (with a one-click fix
+for typos), sortable results and keyboard shortcuts (press `?`) come with
+it, and it works at phone width. The file you open never leaves your browser.
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -275,7 +279,7 @@ SQL text ─▶ lexer ─▶ parser ─▶ AST ─▶ binder/planner ─▶ plan
 | `crates/littlesql-cli` | The `littlesql` shell |
 | `crates/littlesql-wasm` | The engine as WebAssembly, behind a small C ABI |
 | `crates/slt` | The test runner: sqllogictest (read and native modes) and the differential suite |
-| `playground/` | The browser playground (HTML, CSS, JavaScript; no build step) |
+| `playground/` | The browser playground (HTML, CSS, JavaScript; no build step); `lib/` holds its page-free logic, tested by `playground/test/` |
 
 [docs/PLAN.md](docs/PLAN.md) describes the architecture and milestones,
 [docs/DECISIONS.md](docs/DECISIONS.md) every design decision and why,

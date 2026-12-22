@@ -122,7 +122,10 @@ sqllogictest corpus in native mode; 443 / 443 differential tests.
 - M5 Playground: wasm (875 KB), static site, HDB demo database (18 MB,
   credited), per-query plans with loop and row counts, pass rate by
   feature, writes and download; tested in Node and in Chromium —
-  A5.1–A5.3 pass.
+  A5.1–A5.3 pass. After 1.0 the playground gained three made-up sample
+  databases, a schema browser, query history, error hints with fixes,
+  sortable results, shortcuts and a phone layout, with its logic in
+  `playground/lib/` and tests in `playground/test/` (A5.4).
 - M6 Read hardening: read mode reached 100 % on the full corpus, so
   nothing was left to climb; window functions and JSON were then added and
   verified differentially.
