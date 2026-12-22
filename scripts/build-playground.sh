@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the static playground into playground/dist/:
-#   index.html, style.css, app.js, worker.js, engine.js  (copied)
+#   index.html, style.css, app.js, worker.js, engine.js, lib/  (copied)
 #   littlesql.wasm   (the engine, built for wasm32-unknown-unknown)
 #   demo.db          (scripts/build-demo-db.sh)
 #   results.json     (docs/results/results.json, see publish-results.mjs)
@@ -19,8 +19,9 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp playground/index.html playground/style.css playground/app.js \
    playground/worker.js playground/engine.js "$OUT/"
+cp -R playground/lib "$OUT/lib"
 cp target/wasm32-unknown-unknown/release/littlesql_wasm.wasm "$OUT/littlesql.wasm"
 cp target/demo/hdb.db "$OUT/demo.db"
 cp docs/results/results.json "$OUT/results.json"
 echo "playground built in $OUT:"
-ls -l "$OUT" | awk 'NR > 1 { printf "  %-16s %10d bytes\n", $9, $5 }'
+ls -l "$OUT" | awk 'NR > 1 && $1 !~ /^d/ { printf "  %-16s %10d bytes\n", $9, $5 }'

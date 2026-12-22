@@ -1,0 +1,6 @@
+{
+  "showcase": {
+    "tagline": "A small SQLite-compatible database engine written from scratch in Rust, with a command-line shell and a browser playground.",
+    "image": "docs/images/playground.png"
+  }
+}

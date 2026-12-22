@@ -191,6 +191,8 @@ if want M5; then
   }
   check A5.1 "Playground builds; every file under 25 MiB" a51
   check A5.2 "Playground works end to end (Node smoke test)" node scripts/playground-smoke.mjs
+  a54() { node --test playground/test/*.test.mjs; }
+  check A5.4 "Playground logic unit tests pass" a54
 fi
 
 # ---------------------------------------------------------------- M7
