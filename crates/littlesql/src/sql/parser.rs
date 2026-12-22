@@ -84,6 +84,8 @@ pub struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     depth: usize,
+    /// Token spans of `X AND 0` expressions folded to 0 (see `bare_zero`).
+    folded_and: Vec<(usize, usize)>,
     /// Parameter numbering for the current statement, as SQLite does it:
     /// `?` takes the next number, `?N` is N, a name keeps the number it got
     /// the first time.
@@ -99,6 +101,7 @@ pub fn parse_statements(sql: &str) -> Result<Vec<(Stmt, String)>> {
         toks: tokenize(sql)?,
         pos: 0,
         depth: 0,
+        folded_and: Vec::new(),
         param_max: 0,
         param_names: Vec::new(),
     };
@@ -137,6 +140,7 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
         toks: tokenize(sql)?,
         pos: 0,
         depth: 0,
+        folded_and: Vec::new(),
         param_max: 0,
         param_names: Vec::new(),
     };
@@ -1468,18 +1472,38 @@ impl<'a> Parser<'a> {
         if self.depth > 200 {
             return Err(Error::Parse("expression is nested too deeply".into()));
         }
+        let start = self.pos;
         let mut lhs = self.prefix()?;
         while let Some(prec) = self.infix_prec() {
             if prec < min {
                 break;
             }
-            lhs = self.infix(lhs, prec)?;
+            lhs = self.infix(lhs, prec, start)?;
         }
         self.depth -= 1;
         Ok(lhs)
     }
 
-    fn infix(&mut self, lhs: Expr, prec: u8) -> Result<Expr> {
+    /// Whether tokens `from..to` are what SQLite marks EP_IsFalse: an
+    /// integer literal 0, or an AND it already folded to 0, maybe in
+    /// parentheses (`+0` and `-0` are not).
+    fn bare_zero(&self, mut from: usize, mut to: usize, e: &Expr) -> bool {
+        if *e != Expr::Literal(Value::Int(0)) {
+            return false;
+        }
+        while to > from + 1
+            && matches!(self.toks[from].tok, Tok::Op("("))
+            && matches!(self.toks[to - 1].tok, Tok::Op(")"))
+        {
+            from += 1;
+            to -= 1;
+        }
+        (to == from + 1 && matches!(self.toks[from].tok, Tok::Num(_)))
+            || self.folded_and.contains(&(from, to))
+    }
+
+    fn infix(&mut self, lhs: Expr, prec: u8, lhs_start: usize) -> Result<Expr> {
+        let op_pos = self.pos;
         let tok = self.advance();
         let lhs = Box::new(lhs);
         if let Tok::Op(op) = tok {
@@ -1532,11 +1556,20 @@ impl<'a> Parser<'a> {
                 lhs,
                 Box::new(self.expr_bp(prec + 1)?),
             )),
-            "AND" => Ok(Expr::Binary(
-                BinaryOp::And,
-                lhs,
-                Box::new(self.expr_bp(prec + 1)?),
-            )),
+            "AND" => {
+                let rhs_start = self.pos;
+                let rhs = self.expr_bp(prec + 1)?;
+                // SQLite's parser (sqlite3ExprAnd) replaces `X AND 0` and
+                // `0 AND X` with the literal 0 before names are resolved, so
+                // X may even name a column that does not exist.
+                if self.bare_zero(lhs_start, op_pos, &lhs)
+                    || self.bare_zero(rhs_start, self.pos, &rhs)
+                {
+                    self.folded_and.push((lhs_start, self.pos));
+                    return Ok(Expr::Literal(Value::Int(0)));
+                }
+                Ok(Expr::Binary(BinaryOp::And, lhs, Box::new(rhs)))
+            }
             "COLLATE" => Ok(Expr::Collate {
                 expr: lhs,
                 collation: self.ident()?,

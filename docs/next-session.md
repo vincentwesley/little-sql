@@ -2,10 +2,10 @@
 
 ## Status
 - Status: In review
-- Updated: 2026-12-21
-- This session (21 Dec, manager): added `.devpulse.json` so the DevPulse hub shows a one-line description and a cover picture for this project (the repo has no GitHub description). Earlier: first real-browser check of the playground (headless Chromium, 375px and 1280px, dark and light): queries, results, the error box and the Test results tab all work, no console errors. Fixed the four accessibility problems axe found (run-key hint and line numbers under 4.5:1 contrast, query plan and Test results panel not reachable by keyboard, a blank table header); README screenshot retaken on the new page. Draft PR from `claude/project-thread-f0gl0y` into the playground PR's branch
-- Next step: Vin merges top of the stack down: #4 → #3 → #2 → #1 (Squash and merge), then follows docs/NEEDS-VIN.md (Pages, tag v1.0.0)
-- Waiting on Vin: merge #4 → #3 → #2 → #1 (each lands in a branch that is still open); enable GitHub Pages and run "Publish the playground"; push tag v1.0.0; decide what to do about PR #1's 33 commits authored as "Claude"
+- Updated: 2026-12-22
+- This session (22 Dec, manager bug hunt): comparison fuzzing against sqlite3 3.45.1 found 13 wrong answers, all fixed with a regression case each in `tests/differential/regressions.sql` (17 cases fail on main): sum() of text like '3.0', scalar min() ties, min/max/nullif ignoring collation, GROUP BY showing the last row instead of the first (D17 rewritten), bare columns beside a min()/max() with other aggregates, real sums that overflow (NULL), CAST(text AS NUMERIC) past 2^51, replace() with an empty pattern or NULL replacement, printf %q/%w of NULL, zero-padded Inf and %c of '', `X AND 0` folded by the parser, and -2^63 as a real grouping apart from the integer. New `slt fuzz --seed N --count N` and acceptance check A3.2 (seed 1, 3,000 queries); seeds 1 to 60 match. Full corpus unchanged: 5,939,879 / 0 native, 5,729,099 / 0 read. Draft PR from `review/2026-12-22-fuzz-fixes` into main.
+- Next step: Vin merges that draft, then follows docs/NEEDS-VIN.md (Pages, tag v1.0.0)
+- Waiting on Vin: merge the 22 Dec draft; enable GitHub Pages and run "Publish the playground"; push tag v1.0.0; decide what to do about PR #1's 33 commits authored as "Claude"
 
 ## Before anything
 Read this file, `CLAUDE.md`, `docs/HANDOVER.md` and `docs/NEEDS-VIN.md`. Engine features are frozen at 1.0 (`docs/ROADMAP.md`): only real bug fixes. Vin approved one playground upgrade past 1.0 on 2026-12-14 (this PR); nothing more is planned.
