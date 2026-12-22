@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+## Progress notes (every session)
+
+Before a session ends, update `docs/next-session.md` (its `## Status` block: Status, Updated, This session, Next step, Waiting on Vin). Keep Vin's project sheet current too: at the end of every session, before reporting, update this project's row in its source tab of "Vin's Projects" (Focus Projects, Autopilot Projects or IRL & Robotics) with status, next step, open PRs and progress toward Done when. Never edit the Now or Shipped & Upkeep tabs.
+
 ## Done when
 
 The engine opens a real SQLite file, answers SELECT with WHERE, JOIN, GROUP BY and ORDER BY, passes a published set of sqllogictest files in CI with the count in the README, and the playground is live.
