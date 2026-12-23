@@ -797,36 +797,74 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_references(&mut self) -> Result<()> {
-        self.ident()?;
+    /// The part of a foreign key after `REFERENCES`.
+    fn references(&mut self, columns: Vec<String>) -> Result<ForeignKey> {
+        let parent = self.ident()?;
+        let mut parent_columns = Vec::new();
         if self.eat_op("(") {
-            while !self.eat_op(")") {
-                if self.at_eof() {
-                    return Err(self.unexpected());
+            loop {
+                parent_columns.push(self.ident()?);
+                if !self.eat_op(",") {
+                    break;
                 }
-                self.pos += 1;
             }
+            self.expect_op(")")?;
         }
+        let mut fk = ForeignKey {
+            columns,
+            parent,
+            parent_columns,
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+            deferred: false,
+        };
         loop {
             if self.eat_kw("ON") {
-                // ON DELETE|UPDATE  SET NULL|SET DEFAULT|CASCADE|RESTRICT|NO ACTION
-                self.pos += 1;
-                // SET NULL / NO ACTION take two words; the first was eaten
-                // above when present, so skip exactly one more word.
-                let _ = self.eat_kw("SET") || self.eat_kw("NO");
-                self.pos += 1;
+                let delete = if self.eat_kw("DELETE") {
+                    true
+                } else {
+                    self.expect_kw("UPDATE")?;
+                    false
+                };
+                let action = if self.eat_kw("SET") {
+                    if self.eat_kw("NULL") {
+                        FkAction::SetNull
+                    } else {
+                        self.expect_kw("DEFAULT")?;
+                        FkAction::SetDefault
+                    }
+                } else if self.eat_kw("CASCADE") {
+                    FkAction::Cascade
+                } else if self.eat_kw("RESTRICT") {
+                    FkAction::Restrict
+                } else {
+                    self.expect_kw("NO")?;
+                    self.expect_kw("ACTION")?;
+                    FkAction::NoAction
+                };
+                if delete {
+                    fk.on_delete = action;
+                } else {
+                    fk.on_update = action;
+                }
             } else if self.eat_kw("MATCH") {
-                self.pos += 1;
+                self.ident()?;
             } else if self.is_kw("DEFERRABLE")
                 || (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE"))
             {
-                self.eat_kw("NOT");
-                self.pos += 1;
+                let not = self.eat_kw("NOT");
+                self.expect_kw("DEFERRABLE")?;
+                let mut deferred = false;
                 if self.eat_kw("INITIALLY") {
-                    self.pos += 1;
+                    if self.eat_kw("DEFERRED") {
+                        deferred = true;
+                    } else {
+                        self.expect_kw("IMMEDIATE")?;
+                    }
                 }
+                fk.deferred = deferred && !not;
             } else {
-                return Ok(());
+                return Ok(fk);
             }
         }
     }
@@ -904,15 +942,17 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     self.expect_op("(")?;
-                    while !self.eat_op(")") {
-                        if self.at_eof() {
-                            return Err(self.unexpected());
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.ident()?);
+                        if !self.eat_op(",") {
+                            break;
                         }
-                        self.pos += 1;
                     }
+                    self.expect_op(")")?;
                     self.expect_kw("REFERENCES")?;
-                    self.skip_references()?;
-                    ct.constraints.push(TableConstraint::Other);
+                    let fk = self.references(cols)?;
+                    ct.constraints.push(TableConstraint::ForeignKey(fk));
                 } else {
                     return Err(self.unexpected());
                 }
@@ -961,6 +1001,7 @@ impl<'a> Parser<'a> {
             not_null_conflict: None,
             unique_conflict: None,
             checks: Vec::new(),
+            references: Vec::new(),
         };
         loop {
             let mut cname = None;
@@ -1010,7 +1051,8 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("COLLATE") {
                 col.collation = Some(self.ident()?);
             } else if self.eat_kw("REFERENCES") {
-                self.skip_references()?;
+                let fk = self.references(vec![col.name.clone()])?;
+                col.references.push(fk);
             } else if self.is_kw("GENERATED") || self.is_kw("AS") {
                 if self.eat_kw("GENERATED") {
                     self.expect_kw("ALWAYS")?;

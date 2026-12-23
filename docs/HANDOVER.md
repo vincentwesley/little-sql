@@ -104,6 +104,13 @@ by hand.
   (the same kind of difference as AND / OR above).
 - `SELECT y, min(x) FROM t WHERE x IS NULL` over rows that are all NULL:
   SQLite shows `y` from the first row here, Little SQL from the last.
+- Foreign keys (DECISIONS D50): `PRAGMA foreign_key_check` without a
+  table lists tables newest first, which is SQLite's order only while a
+  schema has fewer than ten tables (SQLite walks a hash table); and the
+  child scan applies the child column's affinity where SQLite applies the
+  parent column's, which matters only when the two differ.
+- Foreign key fuzzing in the repo: `scripts/fk-fuzz.sh FIRST LAST`
+  (seeds 1 to 2,000 matched sqlite3 on 23 Dec 2026).
 - Comparison fuzzing in the repo: `slt fuzz --seed N --count N` runs seeded
   random SELECTs over the `types` fixture through both engines; acceptance
   check A3.2 runs seed 1 with 3,000 queries. On 22 Dec 2026 seeds 1 to 60
