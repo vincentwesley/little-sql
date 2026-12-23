@@ -436,6 +436,10 @@ async function run(scope = "auto") {
   const n = report.results.length;
   report.results.forEach((r, i) => out.append(renderResult(r, i, n)));
 
+  // A statement that changed the schema (DROP, CREATE, ALTER) comes before the error is explained, so its
+  // suggestions use the tables as they are now, not as they were before the run.
+  const changedSchema = report.results.some((r) => r.changes || /^\s*(create|drop|alter)\b/i.test(r.sql));
+  if (changedSchema) await refreshSchema();
   if (report.error) {
     const where = describeError(report.error, ran, report.results);
     const which = where.count > 1 ? `Statement ${where.idx + 1} of ${where.count} failed` : "It failed";
@@ -457,7 +461,6 @@ async function run(scope = "auto") {
     rows: last && last.columns.length ? last.rowCount : null,
     ms: Math.round(millis * 10) / 10,
   });
-  if (report.results.some((r) => r.changes || /^\s*(create|drop|alter)\b/i.test(r.sql))) refreshSchema();
 }
 
 function remember(sql, info) {
