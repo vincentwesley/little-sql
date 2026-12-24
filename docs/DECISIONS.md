@@ -162,10 +162,16 @@ select5's 64-table joins plan instantly.
 
 ## D17. Bare columns follow SQLite's row choice
 
-In `SELECT a, b FROM t GROUP BY a`, `b` comes from the last row of the group
-when the engine hashes groups (SQLite sorts and keeps the last row), from the
-first row when groups stream from an index in order (as SQLite does), and
-from the row that set the value of a lone `min()`/`max()`. *Why:* SQLite
+In `SELECT a, b FROM t GROUP BY a`, `b` comes from the first row of the
+group, whether the engine hashes groups (SQLite sorts them, ties in insertion
+order, and keeps the group's first row) or groups stream from an index in
+order. With a `min()` or `max()` in the query (other aggregates beside it
+do not matter) they come from the last row that the last such call took as
+its new value, as SQLite's documented bare-column rule says. The
+same row gives the value shown for a GROUP BY expression whose rows compare
+equal but differ in type (`1` and `1.0`). (Until 22 Dec 2026 the hashed case
+kept the last row; comparison fuzzing against sqlite3 3.45.1 showed SQLite
+keeps the first.) *Why:* SQLite
 documents the value as arbitrary but programs depend on its actual choice;
 the differential suite checks it.
 
@@ -241,7 +247,8 @@ SQLite's for everything the evidence tests use.
 - TEMP tables and TEMP triggers are rejected; TEMP views are kept in the
   connection and never written to the file.
 - Foreign keys are parsed and not enforced, which is SQLite's own default
-  (`PRAGMA foreign_keys` is off unless a program turns it on).
+  (`PRAGMA foreign_keys` is off unless a program turns it on). Enforcement
+  came later, past 1.0: see D50.
 - Writing to a table with an expression or partial index is refused,
   because the index could not be kept up to date.
 - `ALTER TABLE`, savepoints, `VACUUM` and `RAISE()` are not implemented;
@@ -667,3 +674,40 @@ nothing and stops at an unknown conversion; `quote()` writes all decoded
 digits when 15 do not hold the value; `likelihood()` wants a float literal;
 `coalesce`, `ifnull` and `iif` evaluate lazily. Copying the quirks keeps
 answers identical, which is the point of the project.
+
+## D50. Foreign keys follow SQLite's counters, not a check per row
+
+Added past 1.0 at the owner's request (December 2026). With `PRAGMA
+foreign_keys = ON`, Little SQL does what SQLite's `fkey.c` does instead of
+checking each row as it is written: a child row with no parent, or a parent
+removed while child rows still point at it, adds one to a counter; the
+matching repair subtracts one (only while the counter is above zero).
+Immediate keys use a counter that must be zero when the statement ends,
+deferred keys (`DEFERRABLE INITIALLY DEFERRED`, or every key while
+`defer_foreign_keys` is on) one that must be zero at COMMIT, so a statement
+or transaction may break a key for a while and repair it. ON DELETE and ON
+UPDATE actions run as ordinary DELETE and UPDATE statements on the child
+table, which fires its triggers and cascades further; RESTRICT fails at
+once, deferred or not (only `defer_foreign_keys` holds it back). The errors
+SQLite raises while preparing a statement (a missing parent table, a parent
+key that is not unique: "foreign key mismatch") are raised before anything
+changes, following the actions to the tables they would change. DROP TABLE
+of a parent first empties it without triggers, as SQLite does.
+
+SQLite's quirks are copied because the answers must match: a one-row INSERT
+fails an immediate key at once, and what that row added to the deferred
+counter stays; statements that read tables in autocommit (SELECT,
+`foreign_key_check`, `integrity_check`) switch `defer_foreign_keys` off
+again; an UPDATE that touches a foreign key column, or changes a column of
+the index it scans, visits its rows in rowid order (SQLite's two-pass
+update), which also fixed a multi-row `UPDATE ... SET id = id + 1` that
+failed where SQLite succeeds. Lookups are SELECTs against the parent or
+child table, so an index on the key is used.
+
+Checked with `scripts/fk-fuzz.sh` (random workloads through both engines:
+output, errors and `.dump` compared) on 2,000 seeds, and with
+`tests/shell/foreign_keys*.sql`. The fuzzing also found two older UPDATE
+bugs, fixed here: setting an INTEGER PRIMARY KEY to NULL now fails with
+"datatype mismatch", and an UPDATE OR REPLACE that removed a row another
+row then moved under starts from the row now at that key.
+

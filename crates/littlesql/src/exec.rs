@@ -226,8 +226,11 @@ pub fn cast(v: Value, aff: Affinity) -> Value {
         Affinity::Integer => Value::Int(v.to_int()),
         Affinity::Numeric => match v {
             Value::Int(_) | Value::Real(_) => v,
+            // sqlite3VdbeMemNumerify: text written as a real becomes an
+            // integer only when the value is whole and within +/-2^51
+            // (sqlite3RealSameAsInt), so CAST('4e15' AS NUMERIC) stays real.
             other => match other.to_numeric() {
-                Value::Real(r) => crate::value::real_to_int_if_exact(r),
+                Value::Real(r) => real_to_small_int(r),
                 n => n,
             },
         },
@@ -236,6 +239,17 @@ pub fn cast(v: Value, aff: Affinity) -> Value {
             other => Value::blob(crate::value::text_bytes(&other.to_text())),
         },
     }
+}
+
+fn real_to_small_int(r: f64) -> Value {
+    const LIMIT: f64 = 2251799813685248.0; // 2^51
+    if r == 0.0 {
+        return Value::Int(0);
+    }
+    if r.is_finite() && (-LIMIT..LIMIT).contains(&r) && r.fract() == 0.0 {
+        return Value::Int(r as i64);
+    }
+    Value::Real(r)
 }
 
 fn compare_keys(a: &[Value], b: &[Value], order: &[OrderKey]) -> Ordering {
@@ -775,8 +789,14 @@ impl<'a> Exec<'a> {
         // Aggregation: one pass over the joined rows, grouped by a hash of
         // the GROUP BY values.
         let cursors: Vec<usize> = core.sources.iter().map(|s| s.cursor).collect();
-        let minmax_only =
-            agg.calls.len() == 1 && matches!(agg.calls[0].func, AggFunc::Min | AggFunc::Max);
+        // With a min() or max() in the query, SQLite reloads the bare
+        // columns on each row that the last such call (in call order) takes
+        // as its new value (minmaxStep and OP_CollSeq), whatever other
+        // aggregates sit beside it: `SELECT y, count(*), min(y) ...`.
+        let hit_call = agg
+            .calls
+            .iter()
+            .rposition(|c| matches!(c.func, AggFunc::Min | AggFunc::Max));
         let new_states = |agg: &Agg| -> Vec<AggState> {
             agg.calls
                 .iter()
@@ -809,7 +829,11 @@ impl<'a> Exec<'a> {
                         groups.len() - 1
                     }
                 };
-                let mut snapshot = !minmax_only || groups[gi].rows.is_empty();
+                // SQLite reads bare columns (and the shown GROUP BY values)
+                // from the group's first row, unless a min()/max() picks the
+                // row: sqlite3 3.45.1 prints `1|a` for
+                // `SELECT x, y FROM u GROUP BY x` over (1,'a'), (1.0,'b').
+                let mut snapshot = groups[gi].rows.is_empty();
                 let mut args = Vec::new();
                 for (ci, call) in agg.calls.iter().enumerate() {
                     if let Some(f) = &call.filter {
@@ -821,8 +845,13 @@ impl<'a> Exec<'a> {
                     for a in &call.args {
                         args.push(me.eval(a)?);
                     }
-                    if groups[gi].states[ci].step(&args) && minmax_only {
-                        snapshot = true;
+                    let st = &mut groups[gi].states[ci];
+                    let had_best = st.has_best();
+                    let took = st.step(&args);
+                    if Some(ci) == hit_call {
+                        // A NULL argument skips the reload only once a
+                        // value has been seen.
+                        snapshot = took || (args[0].is_null() && !had_best);
                     }
                 }
                 if snapshot {
@@ -1374,8 +1403,14 @@ impl<'a> Exec<'a> {
         project: &mut dyn FnMut(&mut Exec<'a>) -> Result<bool>,
     ) -> Result<()> {
         let cursors: Vec<usize> = core.sources.iter().map(|s| s.cursor).collect();
-        let minmax_only =
-            agg.calls.len() == 1 && matches!(agg.calls[0].func, AggFunc::Min | AggFunc::Max);
+        // With a min() or max() in the query, SQLite reloads the bare
+        // columns on each row that the last such call (in call order) takes
+        // as its new value (minmaxStep and OP_CollSeq), whatever other
+        // aggregates sit beside it: `SELECT y, count(*), min(y) ...`.
+        let hit_call = agg
+            .calls
+            .iter()
+            .rposition(|c| matches!(c.func, AggFunc::Min | AggFunc::Max));
         let new_states = || -> Vec<AggState> {
             agg.calls
                 .iter()
@@ -1436,7 +1471,7 @@ impl<'a> Exec<'a> {
                     )
                 });
                 // Over sorted input SQLite reads bare columns from the group's
-                // first row (unless a lone min()/max() picks the row).
+                // first row (unless a min()/max() picks the row).
                 let mut snapshot = g.rows.is_empty();
                 let mut args = Vec::new();
                 for (ci, call) in agg.calls.iter().enumerate() {
@@ -1449,8 +1484,11 @@ impl<'a> Exec<'a> {
                     for a in &call.args {
                         args.push(me.eval(a)?);
                     }
-                    if g.states[ci].step(&args) && minmax_only {
-                        snapshot = true;
+                    let st = &mut g.states[ci];
+                    let had_best = st.has_best();
+                    let took = st.step(&args);
+                    if Some(ci) == hit_call {
+                        snapshot = took || (args[0].is_null() && !had_best);
                     }
                 }
                 if snapshot {

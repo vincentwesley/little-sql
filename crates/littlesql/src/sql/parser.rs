@@ -84,6 +84,8 @@ pub struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     depth: usize,
+    /// Token spans of `X AND 0` expressions folded to 0 (see `bare_zero`).
+    folded_and: Vec<(usize, usize)>,
     /// Parameter numbering for the current statement, as SQLite does it:
     /// `?` takes the next number, `?N` is N, a name keeps the number it got
     /// the first time.
@@ -99,6 +101,7 @@ pub fn parse_statements(sql: &str) -> Result<Vec<(Stmt, String)>> {
         toks: tokenize(sql)?,
         pos: 0,
         depth: 0,
+        folded_and: Vec::new(),
         param_max: 0,
         param_names: Vec::new(),
     };
@@ -137,6 +140,7 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
         toks: tokenize(sql)?,
         pos: 0,
         depth: 0,
+        folded_and: Vec::new(),
         param_max: 0,
         param_names: Vec::new(),
     };
@@ -793,36 +797,74 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_references(&mut self) -> Result<()> {
-        self.ident()?;
+    /// The part of a foreign key after `REFERENCES`.
+    fn references(&mut self, columns: Vec<String>) -> Result<ForeignKey> {
+        let parent = self.ident()?;
+        let mut parent_columns = Vec::new();
         if self.eat_op("(") {
-            while !self.eat_op(")") {
-                if self.at_eof() {
-                    return Err(self.unexpected());
+            loop {
+                parent_columns.push(self.ident()?);
+                if !self.eat_op(",") {
+                    break;
                 }
-                self.pos += 1;
             }
+            self.expect_op(")")?;
         }
+        let mut fk = ForeignKey {
+            columns,
+            parent,
+            parent_columns,
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+            deferred: false,
+        };
         loop {
             if self.eat_kw("ON") {
-                // ON DELETE|UPDATE  SET NULL|SET DEFAULT|CASCADE|RESTRICT|NO ACTION
-                self.pos += 1;
-                // SET NULL / NO ACTION take two words; the first was eaten
-                // above when present, so skip exactly one more word.
-                let _ = self.eat_kw("SET") || self.eat_kw("NO");
-                self.pos += 1;
+                let delete = if self.eat_kw("DELETE") {
+                    true
+                } else {
+                    self.expect_kw("UPDATE")?;
+                    false
+                };
+                let action = if self.eat_kw("SET") {
+                    if self.eat_kw("NULL") {
+                        FkAction::SetNull
+                    } else {
+                        self.expect_kw("DEFAULT")?;
+                        FkAction::SetDefault
+                    }
+                } else if self.eat_kw("CASCADE") {
+                    FkAction::Cascade
+                } else if self.eat_kw("RESTRICT") {
+                    FkAction::Restrict
+                } else {
+                    self.expect_kw("NO")?;
+                    self.expect_kw("ACTION")?;
+                    FkAction::NoAction
+                };
+                if delete {
+                    fk.on_delete = action;
+                } else {
+                    fk.on_update = action;
+                }
             } else if self.eat_kw("MATCH") {
-                self.pos += 1;
+                self.ident()?;
             } else if self.is_kw("DEFERRABLE")
                 || (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE"))
             {
-                self.eat_kw("NOT");
-                self.pos += 1;
+                let not = self.eat_kw("NOT");
+                self.expect_kw("DEFERRABLE")?;
+                let mut deferred = false;
                 if self.eat_kw("INITIALLY") {
-                    self.pos += 1;
+                    if self.eat_kw("DEFERRED") {
+                        deferred = true;
+                    } else {
+                        self.expect_kw("IMMEDIATE")?;
+                    }
                 }
+                fk.deferred = deferred && !not;
             } else {
-                return Ok(());
+                return Ok(fk);
             }
         }
     }
@@ -900,15 +942,17 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     self.expect_op("(")?;
-                    while !self.eat_op(")") {
-                        if self.at_eof() {
-                            return Err(self.unexpected());
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.ident()?);
+                        if !self.eat_op(",") {
+                            break;
                         }
-                        self.pos += 1;
                     }
+                    self.expect_op(")")?;
                     self.expect_kw("REFERENCES")?;
-                    self.skip_references()?;
-                    ct.constraints.push(TableConstraint::Other);
+                    let fk = self.references(cols)?;
+                    ct.constraints.push(TableConstraint::ForeignKey(fk));
                 } else {
                     return Err(self.unexpected());
                 }
@@ -957,6 +1001,7 @@ impl<'a> Parser<'a> {
             not_null_conflict: None,
             unique_conflict: None,
             checks: Vec::new(),
+            references: Vec::new(),
         };
         loop {
             let mut cname = None;
@@ -1006,7 +1051,8 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("COLLATE") {
                 col.collation = Some(self.ident()?);
             } else if self.eat_kw("REFERENCES") {
-                self.skip_references()?;
+                let fk = self.references(vec![col.name.clone()])?;
+                col.references.push(fk);
             } else if self.is_kw("GENERATED") || self.is_kw("AS") {
                 if self.eat_kw("GENERATED") {
                     self.expect_kw("ALWAYS")?;
@@ -1468,18 +1514,38 @@ impl<'a> Parser<'a> {
         if self.depth > 200 {
             return Err(Error::Parse("expression is nested too deeply".into()));
         }
+        let start = self.pos;
         let mut lhs = self.prefix()?;
         while let Some(prec) = self.infix_prec() {
             if prec < min {
                 break;
             }
-            lhs = self.infix(lhs, prec)?;
+            lhs = self.infix(lhs, prec, start)?;
         }
         self.depth -= 1;
         Ok(lhs)
     }
 
-    fn infix(&mut self, lhs: Expr, prec: u8) -> Result<Expr> {
+    /// Whether tokens `from..to` are what SQLite marks EP_IsFalse: an
+    /// integer literal 0, or an AND it already folded to 0, maybe in
+    /// parentheses (`+0` and `-0` are not).
+    fn bare_zero(&self, mut from: usize, mut to: usize, e: &Expr) -> bool {
+        if *e != Expr::Literal(Value::Int(0)) {
+            return false;
+        }
+        while to > from + 1
+            && matches!(self.toks[from].tok, Tok::Op("("))
+            && matches!(self.toks[to - 1].tok, Tok::Op(")"))
+        {
+            from += 1;
+            to -= 1;
+        }
+        (to == from + 1 && matches!(self.toks[from].tok, Tok::Num(_)))
+            || self.folded_and.contains(&(from, to))
+    }
+
+    fn infix(&mut self, lhs: Expr, prec: u8, lhs_start: usize) -> Result<Expr> {
+        let op_pos = self.pos;
         let tok = self.advance();
         let lhs = Box::new(lhs);
         if let Tok::Op(op) = tok {
@@ -1532,11 +1598,20 @@ impl<'a> Parser<'a> {
                 lhs,
                 Box::new(self.expr_bp(prec + 1)?),
             )),
-            "AND" => Ok(Expr::Binary(
-                BinaryOp::And,
-                lhs,
-                Box::new(self.expr_bp(prec + 1)?),
-            )),
+            "AND" => {
+                let rhs_start = self.pos;
+                let rhs = self.expr_bp(prec + 1)?;
+                // SQLite's parser (sqlite3ExprAnd) replaces `X AND 0` and
+                // `0 AND X` with the literal 0 before names are resolved, so
+                // X may even name a column that does not exist.
+                if self.bare_zero(lhs_start, op_pos, &lhs)
+                    || self.bare_zero(rhs_start, self.pos, &rhs)
+                {
+                    self.folded_and.push((lhs_start, self.pos));
+                    return Ok(Expr::Literal(Value::Int(0)));
+                }
+                Ok(Expr::Binary(BinaryOp::And, lhs, Box::new(rhs)))
+            }
             "COLLATE" => Ok(Expr::Collate {
                 expr: lhs,
                 collation: self.ident()?,

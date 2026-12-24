@@ -2,17 +2,16 @@
 
 [![CI](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml)
 
-**[Try it in your browser](https://vincentwesley.github.io/little-sql/)** ·
-**[Download](https://github.com/vincentwesley/little-sql/releases/latest)** ·
-[Changelog](CHANGELOG.md)
+**Live:** https://vincentwesley.github.io/little-sql/ (opens once GitHub Pages is switched on) · **Stage:** finished; only real bugs get fixed ·
+**[Download](https://github.com/vincentwesley/little-sql/releases/latest)** · [Changelog](CHANGELOG.md)
 
 A small SQL database engine written from scratch in Rust. It opens real
 SQLite database files, answers queries on them and writes to them: it reads
 and writes the SQLite file format and its write-ahead log, walks and splits
 B-trees, parses SQL, plans queries with indexes, and runs joins, grouping,
-ordering, aggregates, subqueries, transactions and triggers. Files it writes
-pass sqlite3's own integrity check. It ships as a command-line shell and as
-a WebAssembly playground that runs in the browser.
+ordering, aggregates, subqueries, transactions, triggers and foreign keys.
+Files it writes pass sqlite3's own integrity check. It ships as a
+command-line shell and as a WebAssembly playground that runs in the browser.
 
 The engine has no dependencies: no SQL parser, storage or query library,
 and no third-party crates at all.
@@ -32,7 +31,7 @@ run the same queries through the `sqlite3` tool and compare the answers.
 | sqllogictest, full corpus (622 files), read mode | 5,729,099 | 0 | 100.00 % |
 | sqllogictest, CI sample (49 files), native mode | 323,361 | 0 | 100.00 % |
 | sqllogictest, CI sample (49 files), read mode | 240,267 | 0 | 100.00 % |
-| Differential tests against sqlite3 3.45.1 | 443 | 0 | 100.00 % |
+| Differential tests against sqlite3 3.45.1 | 461 | 0 | 100.00 % |
 <!-- results:end -->
 
 What the numbers mean:
@@ -228,7 +227,12 @@ and deliberately left as they are:
   and virtual tables other than `json_each` / `json_tree`.
 - `pragma_function_list` and the other pragmas that are not about the
   schema are not available as table-valued functions.
-- Foreign keys are parsed but not enforced, which is also SQLite's default.
+- Foreign keys are enforced only after `PRAGMA foreign_keys = ON`, as in
+  SQLite. Two small differences remain: `PRAGMA foreign_key_check` with no
+  table lists tables newest first (SQLite's order changes once a schema has
+  ten or more tables), and when parent and child key columns have different
+  affinities, finding the child rows of a changed parent applies the child
+  column's affinity where SQLite applies the parent's.
 - Concurrent access from several processes: Little SQL takes no file locks.
   Use one process at a time.
 - Text is stored as valid UTF-8: invalid byte sequences in text (from a
@@ -325,6 +329,7 @@ registration date from Jan-2017 onwards, accessed on 12 November 2026 from
 which is made available under the terms of the
 [Singapore Open Data Licence version 1.0](https://data.gov.sg/open-data-licence).
 
-The SQLite file format, SQL dialect and
-sqllogictest corpus are the work of the SQLite project and are in the public
-domain. Security reports: see [SECURITY.md](SECURITY.md).
+The SQLite file format and SQL dialect are the work of the SQLite project,
+whose code is in the public domain. Its sqllogictest corpus, used only for
+testing, may be used under GPL, BSD, MIT or CC0. Everything else from
+elsewhere is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Security reports: see [SECURITY.md](SECURITY.md).

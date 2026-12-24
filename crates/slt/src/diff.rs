@@ -101,17 +101,51 @@ fn cli_text(v: &littlesql::Value) -> String {
 
 /// Run one differential test file.
 pub fn run_file(path: &Path, scratch: &Path) -> FileResult {
-    let started = Instant::now();
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let category = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let fixtures = path.parent().unwrap_or(Path::new(".")).join("fixtures");
+    match std::fs::read_to_string(path) {
+        Ok(text) => run_text(&name, &category, &text, &fixtures, scratch),
+        Err(e) => {
+            let mut res = FileResult {
+                file: name.clone(),
+                category,
+                tally: Tally::default(),
+                failures: Vec::new(),
+                millis: 0,
+            };
+            res.tally.fail += 1;
+            res.failures.push(Failure {
+                file: name,
+                line: 0,
+                reason: format!("cannot read file: {e}"),
+                sql: String::new(),
+            });
+            res
+        }
+    }
+}
+
+/// Run differential test cases given as text; `fixtures` is the folder
+/// that holds the `-- fixture:` scripts.
+pub fn run_text(
+    name: &str,
+    category: &str,
+    text: &str,
+    fixtures: &Path,
+    scratch: &Path,
+) -> FileResult {
+    let started = Instant::now();
+    let name = name.to_string();
     let mut res = FileResult {
         file: name.clone(),
-        category: path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        category: category.to_string(),
         tally: Tally::default(),
         failures: Vec::new(),
         millis: 0,
@@ -125,23 +159,12 @@ pub fn run_file(path: &Path, scratch: &Path) -> FileResult {
             sql: String::new(),
         });
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            broken(&mut res, format!("cannot read file: {e}"), 1);
-            return res;
-        }
-    };
-    let file = parse(&text);
+    let file = parse(text);
     let n = file.cases.len() as u64;
     let db_path = scratch.join(format!("diff-{}-{}.db", std::process::id(), res.category));
     let _ = std::fs::remove_file(&db_path);
     if let Some(fx) = &file.fixture {
-        let fx_path = path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("fixtures")
-            .join(format!("{fx}.sql"));
+        let fx_path = fixtures.join(format!("{fx}.sql"));
         let built = std::fs::File::open(&fx_path)
             .map_err(|e| e.to_string())
             .and_then(|f| {

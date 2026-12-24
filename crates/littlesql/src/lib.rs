@@ -24,6 +24,7 @@ pub mod datetime;
 pub mod db;
 pub mod error;
 pub mod exec;
+pub mod fkey;
 pub mod fp;
 pub mod func;
 pub mod json;

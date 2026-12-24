@@ -142,7 +142,8 @@ export function explainError(message, ctx = {}) {
   if ((m = msg.match(/^no such table: (.+)$/))) {
     const name = m[1];
     const bare = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : name;
-    const right = closest(bare, tables);
+    // The same name is no suggestion (the table was dropped, or the list is out of date).
+    const right = closest(bare, tables.filter((t) => t.toLowerCase() !== bare.toLowerCase()));
     if (right) return { hint: `There is no table or view called “${name}”. Did you mean ${right}?`, token: name, fix: { wrong: name, right } };
     const hint = tables.length
       ? `There is no table or view called “${name}”. This database has: ${listOf(tables)}.`
