@@ -3,7 +3,8 @@
 ## Status
 - Status: In review
 - Updated: 2026-12-24
-- This session (23 Dec, builder, past 1.0 at Vin's ask): foreign key enforcement in the engine (`PRAGMA foreign_keys`, deferred keys, every ON DELETE / ON UPDATE action, `foreign_key_list`, `foreign_key_check`, DROP TABLE of a parent), done the way SQLite's `fkey.c` does it (DECISIONS D50); new `scripts/fk-fuzz.sh` compares random foreign key workloads with sqlite3 (2,000 seeds identical); fixed three older UPDATE bugs the fuzzer found. Draft PR into #6's branch (engine only; the playground is the manager's). Earlier (21 Dec, manager): `.devpulse.json`; the playground accessibility fixes.
+- This session (24 Dec, builder): the two open drafts (#6 fuzz fixes, #7 foreign keys) are now one draft, so Vin merges once.
+- Earlier (23 Dec, builder, past 1.0 at Vin's ask): foreign key enforcement in the engine (`PRAGMA foreign_keys`, deferred keys, every ON DELETE / ON UPDATE action, `foreign_key_list`, `foreign_key_check`, DROP TABLE of a parent), done the way SQLite's `fkey.c` does it (DECISIONS D50); new `scripts/fk-fuzz.sh` compares random foreign key workloads with sqlite3 (2,000 seeds identical); fixed three older UPDATE bugs the fuzzer found. Draft PR into #6's branch (engine only; the playground is the manager's). Earlier (21 Dec, manager): `.devpulse.json`; the playground accessibility fixes.
 - Also (24 Dec, builder): the publishing workflows are tighter: only the job that publishes may publish, checkouts keep no login, and release files are built without a cache (found by zizmor, now clean).
 - Next step: Vin merges top of the stack down (this draft → #6 → main), then follows docs/NEEDS-VIN.md (Pages, tag)
 - Waiting on Vin: merge the open drafts top down; enable GitHub Pages and run "Publish the playground"; push a release tag
