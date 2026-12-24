@@ -4,9 +4,11 @@
 //! slt run  [--mode read|native] [--suite NAME] [--jobs N] [--json FILE]
 //!          [--failures FILE] [--timeout-ms N] [--min-rate PCT] [--only LIST] PATH...
 //! slt diff [--json FILE] [--failures FILE] DIR
+//! slt fuzz [--seed N] [--count N] [--json FILE] [--failures FILE] FIXTURES_DIR
 //! ```
 
 mod diff;
+mod fuzz;
 mod md5;
 mod oracle;
 mod report;
@@ -21,7 +23,7 @@ use std::time::Instant;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  slt run  [--mode read|native] [--suite NAME] [--jobs N] [--json FILE] [--failures FILE]\n           [--timeout-ms N] [--min-rate PCT] [--only LIST] PATH...\n  slt diff [--json FILE] [--failures FILE] DIR"
+        "usage:\n  slt run  [--mode read|native] [--suite NAME] [--jobs N] [--json FILE] [--failures FILE]\n           [--timeout-ms N] [--min-rate PCT] [--only LIST] PATH...\n  slt diff [--json FILE] [--failures FILE] DIR\n  slt fuzz [--seed N] [--count N] [--json FILE] [--failures FILE] FIXTURES_DIR"
     );
     std::process::exit(2);
 }
@@ -257,6 +259,36 @@ fn main() {
             );
             (results, s)
         }
+        "fuzz" => {
+            let num = |k: &str, d: u64| -> u64 {
+                args.flags
+                    .get(k)
+                    .map(|v| v.parse().unwrap_or_else(|_| usage()))
+                    .unwrap_or(d)
+            };
+            let (seed, count) = (num("seed", 1), num("count", 2000));
+            let Some(fixtures) = args.paths.first() else {
+                usage()
+            };
+            let text = fuzz::generate(seed, count as usize);
+            let name = format!("fuzz-seed-{seed}.sql");
+            let res = diff::run_text(
+                &name,
+                &format!("fuzz-seed-{seed}"),
+                &text,
+                Path::new(fixtures),
+                &scratch_dir(),
+            );
+            let results = vec![res];
+            let s = report::summarize(
+                "comparison fuzzing",
+                "read",
+                &version,
+                &results,
+                started.elapsed().as_secs_f64(),
+            );
+            (results, s)
+        }
         _ => usage(),
     };
     print!("{}", summary.to_text());
@@ -272,7 +304,7 @@ fn main() {
     if let Some(path) = args.flags.get("failures") {
         write_failures(path, &results);
     }
-    if cmd == "diff" {
+    if cmd == "diff" || cmd == "fuzz" {
         let unexpected: Vec<_> = results
             .iter()
             .flat_map(|r| &r.failures)

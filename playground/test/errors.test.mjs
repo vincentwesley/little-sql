@@ -39,6 +39,10 @@ test("unknown tables and columns suggest the closest name", () => {
   assert.deepEqual(explainError("no such table: twons", ctx).fix, { wrong: "twons", right: "towns" });
   assert.match(explainError("no such table: nothing_like_it", ctx).hint, /This database has: resale, towns, sales\./);
   assert.match(explainError("no such table: t", { tables: [] }).hint, /no tables yet/);
+  // A table that was just dropped is never suggested as its own fix.
+  const dropped = explainError("no such table: resale", { ...ctx, tables: ["resale", "towns", "sales"] });
+  assert.equal(dropped.fix, null);
+  assert.doesNotMatch(dropped.hint, /Did you mean resale/);
   assert.deepEqual(explainError("no such column: prcie", ctx).fix, { wrong: "prcie", right: "price" });
   assert.deepEqual(explainError("no such column: r.prcie", ctx).fix, { wrong: "r.prcie", right: "r.price" });
 });

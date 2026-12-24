@@ -162,10 +162,16 @@ select5's 64-table joins plan instantly.
 
 ## D17. Bare columns follow SQLite's row choice
 
-In `SELECT a, b FROM t GROUP BY a`, `b` comes from the last row of the group
-when the engine hashes groups (SQLite sorts and keeps the last row), from the
-first row when groups stream from an index in order (as SQLite does), and
-from the row that set the value of a lone `min()`/`max()`. *Why:* SQLite
+In `SELECT a, b FROM t GROUP BY a`, `b` comes from the first row of the
+group, whether the engine hashes groups (SQLite sorts them, ties in insertion
+order, and keeps the group's first row) or groups stream from an index in
+order. With a `min()` or `max()` in the query (other aggregates beside it
+do not matter) they come from the last row that the last such call took as
+its new value, as SQLite's documented bare-column rule says. The
+same row gives the value shown for a GROUP BY expression whose rows compare
+equal but differ in type (`1` and `1.0`). (Until 22 Dec 2026 the hashed case
+kept the last row; comparison fuzzing against sqlite3 3.45.1 showed SQLite
+keeps the first.) *Why:* SQLite
 documents the value as arbitrary but programs depend on its actual choice;
 the differential suite checks it.
 

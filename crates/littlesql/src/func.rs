@@ -166,10 +166,11 @@ fn f_coalesce(a: &[Value]) -> Result<Value> {
 }
 
 fn f_nullif(a: &[Value]) -> Result<Value> {
-    if !a[0].is_null()
-        && !a[1].is_null()
-        && a[0].compare(&a[1], Collation::Binary) == Ordering::Equal
-    {
+    nullif_in(a, Collation::Binary)
+}
+
+fn nullif_in(a: &[Value], coll: Collation) -> Result<Value> {
+    if !a[0].is_null() && !a[1].is_null() && a[0].compare(&a[1], coll) == Ordering::Equal {
         Ok(Value::Null)
     } else {
         Ok(a[0].clone())
@@ -299,13 +300,27 @@ fn f_rtrim(a: &[Value]) -> Result<Value> {
 }
 
 fn f_replace(a: &[Value]) -> Result<Value> {
-    if a.iter().any(|v| v.is_null()) {
+    // SQLite's replaceFunc checks in this order: a NULL string or pattern
+    // gives NULL; an empty pattern (as a C string, so one that starts with
+    // a NUL byte too) returns the first argument unchanged, even when the
+    // replacement is NULL; only then does a NULL replacement give NULL.
+    if a[0].is_null() || a[1].is_null() {
         return Ok(Value::Null);
     }
-    let (s, from, to) = (text_arg(&a[0]), text_arg(&a[1]), text_arg(&a[2]));
-    if from.is_empty() {
-        return Ok(Value::text(s));
+    let (s, from) = (text_arg(&a[0]), text_arg(&a[1]));
+    if from.is_empty() || from.starts_with('\0') {
+        // SQLite hands back the argument itself: a number keeps its type
+        // (typeof(replace(1, '', 'x')) is integer); a blob was turned into
+        // text by reading it as text first.
+        return Ok(match &a[0] {
+            Value::Blob(_) => Value::text(s),
+            other => other.clone(),
+        });
     }
+    if a[2].is_null() {
+        return Ok(Value::Null);
+    }
+    let to = text_arg(&a[2]);
     Ok(Value::text(s.replace(&from, &to)))
 }
 
@@ -464,6 +479,21 @@ pub(crate) fn fmt_float(x: f64, conv: char, prec: usize, bang: bool, alt: bool) 
     } else {
         fp_round(d0, point0, round, max)
     };
+    fmt_digits(d, point, x == 0.0, conv, prec, bang, alt)
+}
+
+/// Lay out decoded digits `d` (the decimal point after `point` of them) as
+/// `%f`, `%e` or `%g`.
+fn fmt_digits(
+    d: Vec<u8>,
+    point: i32,
+    zero: bool,
+    conv: char,
+    prec: usize,
+    bang: bool,
+    alt: bool,
+) -> String {
+    let p = prec as i32;
     let digit = |i: i64| -> char {
         if i >= 0 && (i as usize) < d.len() {
             (b'0' + d[i as usize]) as char
@@ -471,7 +501,7 @@ pub(crate) fn fmt_float(x: f64, conv: char, prec: usize, bang: bool, alt: bool) 
             '0'
         }
     };
-    let exp = if x == 0.0 { 0 } else { point - 1 };
+    let exp = if zero { 0 } else { point - 1 };
     // %g picks %e or %f from the exponent, with the precision in
     // significant digits.
     let (form, prec) = match conv {
@@ -619,13 +649,17 @@ fn quote_real(r: f64) -> String {
     out
 }
 
-fn extreme(a: &[Value], want: Ordering) -> Result<Value> {
+/// Scalar min() and max(). On ties SQLite's minmaxFunc keeps the later
+/// argument for min() and the earlier one for max(), which shows when equal
+/// values differ in type (`min(3.0, 3)` is 3) or in case under NOCASE.
+fn extreme(a: &[Value], want: Ordering, coll: Collation) -> Result<Value> {
     if a.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }
     let mut best = &a[0];
     for v in &a[1..] {
-        if v.compare(best, Collation::Binary) == want {
+        let c = v.compare(best, coll);
+        if c == want || (want == Ordering::Less && c == Ordering::Equal) {
             best = v;
         }
     }
@@ -633,11 +667,53 @@ fn extreme(a: &[Value], want: Ordering) -> Result<Value> {
 }
 
 fn f_min(a: &[Value]) -> Result<Value> {
-    extreme(a, Ordering::Less)
+    extreme(a, Ordering::Less, Collation::Binary)
 }
 
 fn f_max(a: &[Value]) -> Result<Value> {
-    extreme(a, Ordering::Greater)
+    extreme(a, Ordering::Greater, Collation::Binary)
+}
+
+fn f_min_nocase(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Less, Collation::NoCase)
+}
+
+fn f_max_nocase(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Greater, Collation::NoCase)
+}
+
+fn f_nullif_nocase(a: &[Value]) -> Result<Value> {
+    nullif_in(a, Collation::NoCase)
+}
+
+fn f_min_rtrim(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Less, Collation::RTrim)
+}
+
+fn f_max_rtrim(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Greater, Collation::RTrim)
+}
+
+fn f_nullif_rtrim(a: &[Value]) -> Result<Value> {
+    nullif_in(a, Collation::RTrim)
+}
+
+/// The functions that compare their arguments with a collating sequence
+/// (SQLite's SQLITE_FUNC_NEEDCOLL: min, max and nullif). Given the
+/// collation of the first argument that has one, returns the variant that
+/// compares with it; `None` keeps the BINARY implementation.
+pub fn collated_scalar(name: &str, coll: Collation) -> Option<ScalarFn> {
+    let f: ScalarFn = match (name, coll) {
+        (_, Collation::Binary) => return None,
+        ("min", Collation::NoCase) => f_min_nocase,
+        ("max", Collation::NoCase) => f_max_nocase,
+        ("nullif", Collation::NoCase) => f_nullif_nocase,
+        ("min", Collation::RTrim) => f_min_rtrim,
+        ("max", Collation::RTrim) => f_max_rtrim,
+        ("nullif", Collation::RTrim) => f_nullif_rtrim,
+        _ => return None,
+    };
+    Some(f)
 }
 
 thread_local! {
@@ -1130,7 +1206,13 @@ fn f_printf(a: &[Value]) -> Result<Value> {
             }
             'f' | 'e' | 'E' | 'g' | 'G' => {
                 let r = v.to_real();
-                let body = fmt_float(r.abs(), conv, prec.unwrap_or(6), bang, alt);
+                let body = if zero && r.is_infinite() {
+                    // With the 0 flag SQLite prints an infinity as the
+                    // digit 9 followed by 999 zeros (sqlite3_str_vappendf).
+                    fmt_digits(vec![9], 1000, false, conv, prec.unwrap_or(6), bang, alt)
+                } else {
+                    fmt_float(r.abs(), conv, prec.unwrap_or(6), bang, alt)
+                };
                 format!("{}{}", sign(r < 0.0), body)
             }
             'x' | 'X' | 'o' => {
@@ -1148,12 +1230,14 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                 };
                 format!("{prefix}{digits}")
             }
-            // SQLite repeats the character `precision` times.
+            // SQLite repeats the character `precision` times. An empty
+            // argument gives its terminating NUL byte.
             'c' => text_arg(v)
                 .chars()
                 .next()
-                .map(|c| c.to_string().repeat(prec.unwrap_or(1).max(1)))
-                .unwrap_or_default(),
+                .unwrap_or('\0')
+                .to_string()
+                .repeat(prec.unwrap_or(1).max(1)),
             's' | 'z' => {
                 let s = text_arg(v);
                 match prec {
@@ -1161,7 +1245,10 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                     None => s,
                 }
             }
+            // %q and %w print a NULL argument as "(NULL)".
+            'q' | 'w' if v.is_null() => "(NULL)".into(),
             'q' => text_arg(v).replace('\'', "''"),
+            'w' => text_arg(v).replace('"', "\"\""),
             'Q' => {
                 if v.is_null() {
                     "NULL".into()
@@ -1392,12 +1479,15 @@ impl Kbn {
         }
     }
 
+    /// The sum as sqlite3 3.45.1's sumFinalize computes it: the error term
+    /// is dropped only when it is NaN. If the sum itself overflowed
+    /// (`1e308 + 1e308`), the error term is -Inf and the result NaN, which
+    /// SQLite reports as NULL.
     fn value(&self) -> f64 {
-        let v = self.sum + self.err;
-        if v.is_nan() {
+        if self.err.is_nan() {
             self.sum
         } else {
-            v
+            self.sum + self.err
         }
     }
 }
@@ -1435,6 +1525,11 @@ impl AggState {
 
     /// Feed one row. Returns true when a min/max aggregate found a new
     /// extreme (the caller then remembers that row for bare columns).
+    /// Whether a min()/max() has taken a value yet.
+    pub fn has_best(&self) -> bool {
+        self.best.is_some()
+    }
+
     pub fn step(&mut self, args: &[Value]) -> bool {
         if self.func == AggFunc::CountStar {
             self.count += 1;
@@ -1477,7 +1572,9 @@ impl AggState {
         self.count += 1;
         match self.func {
             AggFunc::Sum | AggFunc::Total | AggFunc::Avg => {
-                match v.clone().apply_numeric_for_compare() {
+                // sqlite3_value_numeric_type(): text written as a real
+                // ('3.0', '1e3') adds as a real, so sum() returns a real.
+                match numeric_type(v) {
                     Value::Int(i) => {
                         if !self.approx {
                             match self.isum.checked_add(i) {
@@ -1562,12 +1659,12 @@ impl AggState {
                     if self.overflow {
                         return Err(Error::Runtime("integer overflow".into()));
                     }
-                    Value::Real(self.kbn.value())
+                    finite(self.kbn.value())
                 } else {
                     Value::Int(self.isum)
                 }
             }
-            AggFunc::Total => Value::Real(if self.approx {
+            AggFunc::Total => finite(if self.approx {
                 self.kbn.value()
             } else {
                 self.isum as f64
@@ -1581,7 +1678,7 @@ impl AggState {
                     } else {
                         self.isum as f64
                     };
-                    Value::Real(s / self.count as f64)
+                    finite(s / self.count as f64)
                 }
             }
             AggFunc::Min | AggFunc::Max => self.best.clone().unwrap_or(Value::Null),

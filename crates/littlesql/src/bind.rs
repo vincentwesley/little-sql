@@ -2670,6 +2670,17 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|a| self.bind_expr(a))
                     .collect::<Result<Vec<_>>>()?;
+                // min(), max() and nullif() compare with the collation of
+                // their first argument that has one (sqlite3GetFuncCollSeq).
+                let f = if bound.len() >= 2 && matches!(name, "min" | "max" | "nullif") {
+                    bound
+                        .iter()
+                        .find_map(collation)
+                        .and_then(|(c, _)| crate::func::collated_scalar(name, c))
+                        .unwrap_or(f)
+                } else {
+                    f
+                };
                 Ok(Expr::Func {
                     name: intern(name),
                     f,

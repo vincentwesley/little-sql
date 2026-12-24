@@ -18,7 +18,7 @@ checks, verified from a fresh clone of `claude/nice-brown-acniv0` (1 min
 | sqllogictest full corpus (622 files), read mode | 5,729,099 | 0 | 100.00 % |
 | sqllogictest CI sample (49 files), native mode | 323,361 | 0 | 100.00 % |
 | sqllogictest CI sample (49 files), read mode | 240,267 | 0 | 100.00 % |
-| Differential tests vs sqlite3 3.45.1 (21 files, 6 fixtures) | 443 | 0 | 100.00 % |
+| Differential tests vs sqlite3 3.45.1 (22 files, 6 fixtures) | 461 | 0 | 100.00 % |
 | Planner: plans identical to sqlite3's `EXPLAIN QUERY PLAN` | 57 | 0 | — |
 | Shell scripts identical to sqlite3 (`tests/shell`) | 31 | 0 | — |
 
@@ -96,6 +96,18 @@ by hand.
 - `AND` / `OR` stop early once the answer is known; SQLite evaluates both
   sides, so an error on the right side (a bad `ESCAPE`, say) can surface
   in sqlite3 and not here.
+- `replace(X, '', Y)` with a numeric X: SQLite hands back X still holding
+  the text it made, and that value then compares as a number even against
+  a TEXT column (`replace(-2.25, '', '') >= ''` is 0 there, 1 here).
+- `NULL IN (..., abs(-9223372036854775808))`: SQLite evaluates the whole
+  list and reports the overflow; Little SQL stops once the LHS is NULL
+  (the same kind of difference as AND / OR above).
+- `SELECT y, min(x) FROM t WHERE x IS NULL` over rows that are all NULL:
+  SQLite shows `y` from the first row here, Little SQL from the last.
+- Comparison fuzzing in the repo: `slt fuzz --seed N --count N` runs seeded
+  random SELECTs over the `types` fixture through both engines; acceptance
+  check A3.2 runs seed 1 with 3,000 queries. On 22 Dec 2026 seeds 1 to 60
+  (180,000 queries) matched after the fixes in `tests/differential/regressions.sql`.
 - Differential fuzzing (scratch generators, not in the repo): joins,
   aggregates and windows over 4,500 queries, 1,100 write workloads and
   ~12,000 scalar expressions; the only remaining differences are the
@@ -104,7 +116,7 @@ by hand.
 ## Done and verified
 
 Final pass rate: **5,939,879 / 5,939,879 (100.00 %)** on the full
-sqllogictest corpus in native mode; 443 / 443 differential tests.
+sqllogictest corpus in native mode; 461 / 461 differential tests.
 
 - M0 Foundations: Cargo workspace, MIT licence, SECURITY.md, README for
   users, CI on GitHub Actions (fmt, clippy, tests, build, acceptance;

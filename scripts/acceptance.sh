@@ -149,6 +149,8 @@ if want M3; then
       --failures results/differential-failures.txt tests/differential
   }
   check A3.1 "Differential suite: no unexpected mismatches" a31
+  check A3.2 "Comparison fuzzing: 3,000 seeded random queries match sqlite3" \
+    "$SLT" fuzz --seed 1 --count 3000 tests/differential/fixtures
 fi
 
 # ---------------------------------------------------------------- M4
