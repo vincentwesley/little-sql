@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml)
 
-**Live:** https://vincentwesley.github.io/little-sql/ · **Stage:** finished; only real bugs get fixed ·
+**Live:** https://vincentwesley.github.io/little-sql/ (opens once GitHub Pages is switched on) · **Stage:** finished; only real bugs get fixed ·
 **[Download](https://github.com/vincentwesley/little-sql/releases/latest)** · [Changelog](CHANGELOG.md)
 
 A small SQL database engine written from scratch in Rust. It opens real
