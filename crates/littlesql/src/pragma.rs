@@ -40,6 +40,20 @@ pub const PRAGMAS: &[(&str, &[&str], bool)] = &[
         true,
     ),
     ("database_list", &["seq", "name", "file"], false),
+    (
+        "foreign_key_list",
+        &[
+            "id",
+            "seq",
+            "table",
+            "from",
+            "to",
+            "on_update",
+            "on_delete",
+            "match",
+        ],
+        true,
+    ),
 ];
 
 /// The columns of schema pragma `name`, if it is one.
@@ -94,6 +108,11 @@ fn run(
                     Value::text(n),
                     Value::text(path),
                 ]);
+            }
+        }
+        "foreign_key_list" => {
+            if let Some(t) = arg.map(|a| schema.table_in(db, a)).transpose()?.flatten() {
+                rows = crate::fkey::list_rows(&t);
             }
         }
         "table_info" | "table_xinfo" => {

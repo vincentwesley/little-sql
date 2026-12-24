@@ -3,6 +3,7 @@ name: Release
 # Pushing a tag such as v1.0.0 builds the `littlesql` shell for Linux,
 # macOS and Windows and the playground, and publishes them as a GitHub
 # release whose notes are that version's section of CHANGELOG.md.
+# No build cache here on purpose: what gets published is built from the tag alone.
 on:
   push:
     tags: ["v*"]
@@ -25,8 +26,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --release -p littlesql-cli
       - name: Package
@@ -50,10 +52,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@807c3e19403fc1e274490ad35856ac39b69c19a1 # 1.97.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install sqlite3 (builds the demo database)
         run: sudo apt-get update && sudo apt-get install -y sqlite3
       - name: Build
@@ -76,6 +79,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist

@@ -73,10 +73,12 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
                     "cannot commit - no transaction is active".into(),
                 ));
             }
+            crate::fkey::check_commit(db)?;
             commit(db)?;
             db.explicit_txn.set(false);
             db.savepoints.borrow_mut().clear();
             db.savepoint_txn.set(false);
+            crate::fkey::end_transaction(db);
             return Ok(ResultSet::default());
         }
         Stmt::Rollback => {
@@ -89,6 +91,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
             db.explicit_txn.set(false);
             db.savepoints.borrow_mut().clear();
             db.savepoint_txn.set(false);
+            crate::fkey::end_transaction(db);
             db.reload_schema()?;
             return Ok(ResultSet::default());
         }
@@ -102,6 +105,7 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
             }
             let sps = savepoint_all(db);
             db.savepoints.borrow_mut().push((name.clone(), sps));
+            db.fk.saved.borrow_mut().push(crate::fkey::snapshot(db));
             return Ok(ResultSet::default());
         }
         Stmt::Release(name) | Stmt::RollbackTo(name) => {
@@ -118,13 +122,23 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
                 let saved = sps[pos].1.clone();
                 std::mem::drop(sps);
                 restore_all(saved);
+                let mut fks = db.fk.saved.borrow_mut();
+                fks.truncate(pos + 1);
+                if let Some(n) = fks.last() {
+                    crate::fkey::restore(db, *n);
+                }
                 db.reload_schema()?;
             } else {
+                if pos == 0 && db.savepoint_txn.get() {
+                    crate::fkey::check_commit(db)?;
+                }
                 db.savepoints.borrow_mut().truncate(pos);
+                db.fk.saved.borrow_mut().truncate(pos);
                 if pos == 0 && db.savepoint_txn.get() {
                     commit(db)?;
                     db.explicit_txn.set(false);
                     db.savepoint_txn.set(false);
+                    crate::fkey::end_transaction(db);
                 }
             }
             return Ok(ResultSet::default());
@@ -138,14 +152,22 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
     let sp = savepoint_all(db);
     db.conflict_end.set(0);
     let before = crate::func::counters();
-    match db.with_target(target, || execute(db, stmt, text)) {
+    let fk_before = crate::fkey::snapshot(db);
+    db.fk.immediate.set(0);
+    db.fk.keep_deferred.set(false);
+    let outcome = db
+        .with_target(target, || execute(db, stmt, text))
+        .and_then(|rs| crate::fkey::check_statement(db).map(|()| rs));
+    match outcome {
         Ok(rs) => {
             if !db.explicit_txn.get() {
                 if let Err(e) = commit(db) {
                     rollback_all(db);
+                    crate::fkey::end_transaction(db);
                     db.reload_schema()?;
                     return Err(e);
                 }
+                crate::fkey::end_transaction(db);
             }
             // total_changes() also counts what trigger bodies changed
             // (added as they ran); changes() only this statement's rows.
@@ -172,17 +194,33 @@ pub(crate) fn run_write(db: &Database, stmt: &Stmt, text: &str) -> Result<Result
                     db.explicit_txn.set(false);
                     db.savepoints.borrow_mut().clear();
                     db.savepoint_txn.set(false);
+                    crate::fkey::end_transaction(db);
                 }
                 // RAISE(FAIL): what the statement already did stays.
                 Some(crate::error::RaiseKind::Fail) => {
                     if !db.explicit_txn.get() {
                         commit(db)?;
+                        crate::fkey::end_transaction(db);
                     }
                     db.reload_schema()?;
                     return Err(e);
                 }
-                _ if db.explicit_txn.get() => restore_all(sp),
-                _ => rollback_all(db),
+                _ if db.explicit_txn.get() => {
+                    restore_all(sp);
+                    if !db.fk.keep_deferred.get() {
+                        crate::fkey::restore(db, fk_before);
+                    }
+                }
+                _ => {
+                    rollback_all(db);
+                    // A statement that failed to prepare never began a
+                    // transaction, so `defer_foreign_keys` stays as it was.
+                    let defer = db.fk.defer.get();
+                    crate::fkey::end_transaction(db);
+                    if matches!(e, Error::Sql(_)) {
+                        db.fk.defer.set(defer);
+                    }
+                }
             }
             crate::func::set_counters(crate::func::ConnCounters {
                 last_insert_rowid: before.last_insert_rowid,
@@ -575,6 +613,7 @@ fn create_table(db: &Database, ct: &CreateTable, text: &str) -> Result<ResultSet
                     not_null_conflict: None,
                     unique_conflict: None,
                     checks: Vec::new(),
+                    references: Vec::new(),
                 });
             }
             let sql = format!("CREATE TABLE {}({})", quote_ident(&ct.name), defs.join(","));
@@ -855,6 +894,23 @@ fn drop(db: &Database, kind: DropKind, if_exists: bool, name: &str) -> Result<Re
             if lname.starts_with("sqlite_") {
                 return Err(Error::Sql(format!("table {name} may not be dropped")));
             }
+            if crate::fkey::drop_needs_delete(db, &t) {
+                // SQLite empties a parent table first (without its
+                // triggers), so ON DELETE actions run and NO ACTION keys
+                // fail; the statement then fails before the schema changes.
+                let del = Stmt::Delete(ast::Delete {
+                    db: Some(db.file_name(t.file())),
+                    table: t.name.clone(),
+                    with: Vec::new(),
+                    returning: Vec::new(),
+                    where_: None,
+                });
+                TRIGGERS_OFF.with(|f| f.set(true));
+                let r = execute(db, &del, "");
+                TRIGGERS_OFF.with(|f| f.set(false));
+                r?;
+                crate::fkey::check_drop(db)?;
+            }
             for r in &schema.rows {
                 if r.tbl_name.eq_ignore_ascii_case(name)
                     && matches!(r.kind.as_str(), "table" | "index" | "trigger")
@@ -1058,6 +1114,8 @@ thread_local! {
     /// Triggers currently running, innermost last. A trigger never fires
     /// itself again (SQLite's default, recursive_triggers = OFF).
     static FIRING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set while DROP TABLE empties a table, which runs no triggers.
+    static TRIGGERS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Does trigger `t` watch the object called `table` in the target file?
@@ -1097,6 +1155,9 @@ fn triggers_for(
     event: Event,
     set_cols: &[String],
 ) -> Vec<Rc<crate::schema::Trigger>> {
+    if TRIGGERS_OFF.with(|f| f.get()) {
+        return Vec::new();
+    }
     db.schema()
         .triggers
         .iter()
@@ -1116,6 +1177,9 @@ fn triggers_for(
 }
 
 fn has_triggers(db: &Database, table: &str, event: Event) -> bool {
+    if TRIGGERS_OFF.with(|f| f.get()) {
+        return false;
+    }
     db.schema().triggers.iter().any(|t| {
         watches(db, t, table)
             && matches!(
@@ -1518,7 +1582,7 @@ impl<'d> Inserter<'d> {
             }
             match self.effective(self.con_conflict(&con)) {
                 OnConflict::Ignore => return Ok(Resolution::Skip),
-                OnConflict::Replace => self.delete_row(other, &old)?,
+                OnConflict::Replace => self.delete_with_fks(other, &old)?,
                 how => return Err(self.fail_with(how, self.con_error(&con))),
             }
         }
@@ -1953,6 +2017,14 @@ impl<'d> Inserter<'d> {
         Ok(())
     }
 
+    /// Delete a row as a statement does, with foreign key checks and
+    /// actions (for rows that REPLACE removes).
+    fn delete_with_fks(&self, rowid: i64, row: &[Value]) -> Result<()> {
+        crate::fkey::before_delete(self.db, &self.table, rowid, row, None)?;
+        self.delete_row(rowid, row)?;
+        crate::fkey::after_delete(self.db, &self.table, row)
+    }
+
     /// Resolve every uniqueness conflict for `row` (about to be stored with
     /// `rowid`): an error, a skip (Ok(false)), or deleting the old rows.
     fn resolve_conflicts(&self, row: &[Value], rowid: i64) -> Result<bool> {
@@ -1990,6 +2062,7 @@ impl<'d> Inserter<'d> {
         if let Some(ipk) = self.table.ipk {
             row[ipk] = Value::Int(rowid);
         }
+        crate::fkey::before_insert(self.db, &self.table, &row, None)?;
         self.store(&row, rowid)?;
         if !self.table.without_rowid {
             self.bump_sequence(rowid)?;
@@ -2040,6 +2113,7 @@ impl<'d> Inserter<'d> {
                 if let Some(ipk) = self.table.ipk {
                     row[ipk] = Value::Int(rowid);
                 }
+                crate::fkey::before_insert(self.db, &self.table, &row, None)?;
                 self.store(&row, rowid)?;
                 if !self.table.without_rowid {
                     self.bump_sequence(rowid)?;
@@ -2189,6 +2263,38 @@ fn target_table(db: &Database, name: &str) -> Result<Rc<Table>> {
     }
 }
 
+/// Does an UPDATE's SET list change column `c`?
+fn targets_col(sets: &[(Option<usize>, AExpr)], c: usize) -> bool {
+    sets.iter().any(|(t, _)| *t == Some(c))
+}
+
+/// Does some uniqueness constraint of the table say ON CONFLICT REPLACE?
+fn has_replace(table: &Table) -> bool {
+    table.pk_conflict == Some(OnConflict::Replace)
+        || table
+            .indexes
+            .iter()
+            .any(|i| i.on_conflict == Some(OnConflict::Replace))
+}
+
+/// A name for the rowid that no column of the table hides.
+pub(crate) fn rowid_name_of(table: &Table) -> Option<&'static str> {
+    rowid_name(table)
+}
+
+/// Every row of a table, as (rowid, values).
+pub(crate) fn rows_of(db: &Database, table: &Table) -> Result<Vec<(i64, Vec<Value>)>> {
+    all_rows(db, table)
+}
+
+/// Run a statement inside the one now running, as a trigger body
+/// statement runs (used by foreign key actions).
+pub(crate) fn run_nested(db: &Database, stmt: &Stmt) -> Result<ResultSet> {
+    let target = statement_target(db, stmt)?;
+    prepare_file(&target)?;
+    db.with_target(target, || execute(db, stmt, ""))
+}
+
 /// A name for the rowid that no column of the table hides.
 fn rowid_name(table: &Table) -> Option<&'static str> {
     ["rowid", "_rowid_", "oid"]
@@ -2218,7 +2324,20 @@ fn insert(db: &Database, ins: &ast::Insert) -> Result<ResultSet> {
         return Ok(rs);
     }
     let table = target_table(db, &ins.table)?;
+    let replace = ins.on_conflict == OnConflict::Replace
+        || (ins.on_conflict == OnConflict::Default && has_replace(&table));
+    crate::fkey::prepare(db, &table, crate::fkey::Change::Insert { replace })?;
     let triggered = has_triggers(db, &table.name, Event::Insert);
+    let one_row = matches!(&ins.source, InsertSource::Select(sel)
+        if sel.with.is_empty() && matches!(&sel.body, SelectBody::Values(v) if v.len() == 1));
+    db.fk.single.set(
+        one_row
+            && !triggered
+            && !replace
+            && ins.upsert.is_empty()
+            && db.fk.nested.get() == 0
+            && FIRING.with(|f| f.borrow().is_empty()),
+    );
     let ncols = table.columns.len();
     // Which table column each supplied value goes to (None: the rowid).
     // Generated columns take no values.
@@ -2508,6 +2627,38 @@ fn has_subquery(e: &AExpr) -> bool {
     found
 }
 
+thread_local! {
+    /// The index the last `target_rows_from` scanned, if any.
+    static SCAN_INDEX: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The index a query plan scans `table` with (`USING [COVERING] INDEX x`).
+fn scan_index(rs: &ResultSet, table: &Table) -> Option<String> {
+    rs.plan.iter().find_map(|l| {
+        let rest = l
+            .text
+            .strip_prefix("SEARCH ")
+            .or_else(|| l.text.strip_prefix("SCAN "))?;
+        // The table may be shown with its file: `main.t`.
+        let rest = match rest.split_once(' ') {
+            Some((name, rest))
+                if name.eq_ignore_ascii_case(&table.name)
+                    || name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, n)| n.eq_ignore_ascii_case(&table.name)) =>
+            {
+                rest
+            }
+            _ => return None,
+        };
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("USING COVERING INDEX ")
+            .or_else(|| rest.strip_prefix("USING INDEX "))?;
+        Some(rest.split_whitespace().next()?.to_string())
+    })
+}
+
 /// The rows of `table` a statement changes, joined with `from` (UPDATE
 /// ... FROM) under the name `alias`. With a join, each target row comes
 /// once, with the extra values of its last matching row (as SQLite).
@@ -2554,6 +2705,7 @@ fn target_rows_from(
     let mut sel = select_of(cols, items, where_.clone());
     sel.with = with.to_vec();
     let rs = db.run_select(&sel, true)?;
+    SCAN_INDEX.with(|c| *c.borrow_mut() = scan_index(&rs, table));
     let n = table.columns.len();
     let rows: Vec<TargetRow> = rs
         .rows
@@ -2612,9 +2764,13 @@ fn delete(db: &Database, del: &ast::Delete) -> Result<ResultSet> {
         return Ok(rs);
     }
     let table = target_table(db, &del.table)?;
+    crate::fkey::prepare(db, &table, crate::fkey::Change::Delete)?;
     let ins = Inserter::new(db, &table, OnConflict::Abort)?;
     let w = Writer::new(&db.target());
-    let triggered = has_triggers(db, &table.name, Event::Delete);
+    // Foreign key actions may change or remove rows further down the
+    // list, so they take the careful path that triggers take.
+    let triggered =
+        has_triggers(db, &table.name, Event::Delete) || crate::fkey::involved(db, &table);
     let mut ret = Returning::new(db, &table, &del.returning)?;
     if del.where_.is_none() && !triggered && del.returning.is_empty() && del.with.is_empty() {
         // DELETE without WHERE empties the b-trees directly.
@@ -2654,6 +2810,7 @@ fn delete(db: &Database, del: &ast::Delete) -> Result<ResultSet> {
             changes += 1;
             continue;
         }
+        let fks = crate::fkey::involved(db, &table);
         let Some(row) = current(*rowid, row)? else {
             continue;
         };
@@ -2672,7 +2829,13 @@ fn delete(db: &Database, del: &ast::Delete) -> Result<ResultSet> {
         let Some(now) = current(*rowid, &row)? else {
             continue;
         };
+        if fks {
+            crate::fkey::before_delete(db, &table, *rowid, &now, None)?;
+        }
         ins.delete_row(*rowid, &now)?;
+        if fks {
+            crate::fkey::after_delete(db, &table, &now)?;
+        }
         ret.add(db, &table, *rowid, &now)?;
         changes += 1;
         fire(
@@ -2736,6 +2899,24 @@ fn update(db: &Database, up: &ast::Update) -> Result<ResultSet> {
             None => return Err(Error::Sql(format!("no such column: {name}"))),
         }
     }
+    {
+        let set = |c: usize| {
+            sets.iter().any(|(t, _)| match t {
+                Some(i) => *i == c,
+                None => table.ipk == Some(c),
+            })
+        };
+        let replace = up.on_conflict == OnConflict::Replace
+            || (up.on_conflict == OnConflict::Default && has_replace(&table));
+        crate::fkey::prepare(
+            db,
+            &table,
+            crate::fkey::Change::Update {
+                cols: &set,
+                replace,
+            },
+        )?;
+    }
     let mut rows = target_rows_from(
         db,
         &table,
@@ -2758,11 +2939,40 @@ fn update(db: &Database, up: &ast::Update) -> Result<ResultSet> {
                     .indexes
                     .iter()
                     .any(|i| i.on_conflict == Some(OnConflict::Replace))));
+    // SQLite updates in one pass, in scan order, unless something rules
+    // that out; otherwise it collects the rows first and visits them in
+    // rowid (or primary key) order. Foreign keys on the changed columns,
+    // and a scan over an index the update changes, also rule it out.
+    let fk_cols = db.fk.on.get() && {
+        let set = |c: usize| {
+            sets.iter().any(|(t, _)| match t {
+                Some(i) => *i == c,
+                None => table.ipk == Some(c),
+            })
+        };
+        table.fks.iter().any(|fk| {
+            fk.columns
+                .iter()
+                .any(|n| table.column_index(n).is_some_and(set))
+        }) || crate::fkey::referencing(db, &table).iter().any(|(_, fk)| {
+            crate::fkey::parent_key_named(&table, fk)
+                .iter()
+                .any(|c| set(*c))
+        })
+    };
+    let scanned_index_changes = SCAN_INDEX.with(|c| c.borrow().clone()).is_some_and(|name| {
+        table.indexes.iter().any(|ix| {
+            ix.name.eq_ignore_ascii_case(&name)
+                && (ix.cols.iter().any(|k| targets_col(&sets, k.col)) || !ix.exprs.is_empty())
+        })
+    });
     if up.from.is_empty()
         && (triggered
             || !up.returning.is_empty()
             || changes_key
             || replace
+            || fk_cols
+            || scanned_index_changes
             || up.where_.as_ref().is_some_and(has_subquery))
     {
         in_key_order(&table, &mut rows);
@@ -2796,6 +3006,21 @@ fn apply_update(
     old: Vec<Value>,
     newvals: Vec<Value>,
 ) -> Result<Option<(i64, Vec<Value>)>> {
+    // Start from the row as it is now: an earlier REPLACE may have removed
+    // it, or put another row under its key (which SQLite then updates).
+    let current = if table.without_rowid {
+        let pk = table.pk_index.clone().unwrap();
+        let key: Vec<Value> = pk.cols.iter().map(|c| old[c.col].clone()).collect();
+        match ins.find_entry(&pk, &key)? {
+            Some(e) => Some(ins.wr_row(&e)?),
+            None => None,
+        }
+    } else {
+        ins.row_at(rowid)?
+    };
+    let Some(old) = current else {
+        return Ok(None);
+    };
     let mut row = old.clone();
     let mut new_rowid = rowid;
     for (target, v) in targets.iter().zip(newvals) {
@@ -2811,7 +3036,7 @@ fn apply_update(
         if targets.contains(&Some(ipk)) {
             match row[ipk].clone().apply_affinity(Affinity::Integer) {
                 Value::Int(r) => new_rowid = r,
-                Value::Null => new_rowid = rowid,
+                // SQLite refuses NULL here (an INSERT picks a new rowid).
                 _ => return Err(Error::Constraint("datatype mismatch".into())),
             }
         } else if new_rowid != rowid {
@@ -2821,17 +3046,6 @@ fn apply_update(
     let mut row = ins.shape(row, Some(new_rowid))?;
     if let Some(ipk) = table.ipk {
         row[ipk] = Value::Int(new_rowid);
-    }
-    // The row may have been removed by an earlier REPLACE.
-    let still_there = if table.without_rowid {
-        let pk = table.pk_index.clone().unwrap();
-        let key: Vec<Value> = pk.cols.iter().map(|c| old[c.col].clone()).collect();
-        ins.find_entry(&pk, &key)?.is_some()
-    } else {
-        ins.row_at(rowid)?.is_some()
-    };
-    if !still_there {
-        return Ok(None);
     }
     if triggered {
         let tr = trigger_row(table, Some((new_rowid, &row)), Some((rowid, &old)));
@@ -2849,14 +3063,22 @@ fn apply_update(
     let Some(row) = ins.check_row(row)? else {
         return Ok(None);
     };
+    let changed = |c: usize| {
+        targets.contains(&Some(c))
+            || (table.ipk == Some(c) && (targets.contains(&None) || new_rowid != rowid))
+    };
+    let fk_old = crate::fkey::before_delete(db, table, rowid, &old, Some(&changed))?;
     // Take the old row out first so it never conflicts with itself.
     ins.delete_row(rowid, &old)?;
     if !ins.resolve_conflicts(&row, new_rowid)? {
         // OR IGNORE: put the old row back unchanged.
+        fk_old.undo(db);
         ins.store(&old_with_rowid(table, old, rowid), rowid)?;
         return Ok(None);
     }
+    crate::fkey::before_insert(db, table, &row, Some(&changed))?;
     ins.store(&row, new_rowid)?;
+    crate::fkey::after_update(db, table, &old, &row, &changed)?;
     if triggered {
         let tr = trigger_row(table, Some((new_rowid, &row)), Some((rowid, &old)));
         fire(

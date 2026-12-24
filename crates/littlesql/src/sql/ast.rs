@@ -462,6 +462,46 @@ pub struct ColumnDef {
     pub unique_conflict: Option<OnConflict>,
     /// Column-level CHECK constraints.
     pub checks: Vec<Check>,
+    /// Column-level `REFERENCES` clauses (the column is the child key).
+    pub references: Vec<ForeignKey>,
+}
+
+/// What a foreign key does when its parent key is deleted or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FkAction {
+    NoAction,
+    Restrict,
+    SetNull,
+    SetDefault,
+    Cascade,
+}
+
+impl FkAction {
+    /// The name `PRAGMA foreign_key_list` shows.
+    pub fn name(self) -> &'static str {
+        match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+            FkAction::Cascade => "CASCADE",
+        }
+    }
+}
+
+/// A FOREIGN KEY constraint, as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKey {
+    /// The child key: columns of the table the constraint belongs to.
+    pub columns: Vec<String>,
+    /// The parent table.
+    pub parent: String,
+    /// The parent key columns; empty means the parent's primary key.
+    pub parent_columns: Vec<String>,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
+    /// `DEFERRABLE INITIALLY DEFERRED`.
+    pub deferred: bool,
 }
 
 /// A generated column's expression and whether its value is stored.
@@ -495,9 +535,8 @@ pub enum TableConstraint {
     PrimaryKey(Vec<IndexedColumn>, Option<OnConflict>),
     Unique(Vec<IndexedColumn>, Option<OnConflict>),
     Check(Check),
-    /// FOREIGN KEY constraints are parsed and, as in SQLite by default,
-    /// not enforced.
-    Other,
+    /// Enforced only while `PRAGMA foreign_keys` is on, as in SQLite.
+    ForeignKey(ForeignKey),
 }
 
 #[derive(Clone, Debug, PartialEq)]
