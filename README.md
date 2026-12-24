@@ -2,9 +2,8 @@
 
 [![CI](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/vincentwesley/little-sql/actions/workflows/ci.yml)
 
-**[Try it in your browser](https://vincentwesley.github.io/little-sql/)** ·
-**[Download](https://github.com/vincentwesley/little-sql/releases/latest)** ·
-[Changelog](CHANGELOG.md)
+**Live:** https://vincentwesley.github.io/little-sql/ · **Stage:** finished; only real bugs get fixed ·
+**[Download](https://github.com/vincentwesley/little-sql/releases/latest)** · [Changelog](CHANGELOG.md)
 
 A small SQL database engine written from scratch in Rust. It opens real
 SQLite database files, answers queries on them and writes to them: it reads
@@ -330,6 +329,7 @@ registration date from Jan-2017 onwards, accessed on 12 November 2026 from
 which is made available under the terms of the
 [Singapore Open Data Licence version 1.0](https://data.gov.sg/open-data-licence).
 
-The SQLite file format, SQL dialect and
-sqllogictest corpus are the work of the SQLite project and are in the public
-domain. Security reports: see [SECURITY.md](SECURITY.md).
+The SQLite file format and SQL dialect are the work of the SQLite project,
+whose code is in the public domain. Its sqllogictest corpus, used only for
+testing, may be used under GPL, BSD, MIT or CC0. Everything else from
+elsewhere is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Security reports: see [SECURITY.md](SECURITY.md).

@@ -1,0 +1,10 @@
+version: 2
+# House preset (monthly, grouped, a week's wait after a release). No cargo or npm entry: this repo
+# has no third-party crates or packages, only GitHub Actions.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
