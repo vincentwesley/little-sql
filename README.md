@@ -10,9 +10,9 @@ A small SQL database engine written from scratch in Rust. It opens real
 SQLite database files, answers queries on them and writes to them: it reads
 and writes the SQLite file format and its write-ahead log, walks and splits
 B-trees, parses SQL, plans queries with indexes, and runs joins, grouping,
-ordering, aggregates, subqueries, transactions and triggers. Files it writes
-pass sqlite3's own integrity check. It ships as a command-line shell and as
-a WebAssembly playground that runs in the browser.
+ordering, aggregates, subqueries, transactions, triggers and foreign keys.
+Files it writes pass sqlite3's own integrity check. It ships as a
+command-line shell and as a WebAssembly playground that runs in the browser.
 
 The engine has no dependencies: no SQL parser, storage or query library,
 and no third-party crates at all.
@@ -228,7 +228,12 @@ and deliberately left as they are:
   and virtual tables other than `json_each` / `json_tree`.
 - `pragma_function_list` and the other pragmas that are not about the
   schema are not available as table-valued functions.
-- Foreign keys are parsed but not enforced, which is also SQLite's default.
+- Foreign keys are enforced only after `PRAGMA foreign_keys = ON`, as in
+  SQLite. Two small differences remain: `PRAGMA foreign_key_check` with no
+  table lists tables newest first (SQLite's order changes once a schema has
+  ten or more tables), and when parent and child key columns have different
+  affinities, finding the child rows of a changed parent applies the child
+  column's affinity where SQLite applies the parent's.
 - Concurrent access from several processes: Little SQL takes no file locks.
   Use one process at a time.
 - Text is stored as valid UTF-8: invalid byte sequences in text (from a
