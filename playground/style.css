@@ -495,3 +495,8 @@ kbd:not(.keys) {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Windows contrast themes drop the shadow and the colour that show the editor has the keyboard. */
+@media (forced-colors: active) {
+  .editor:focus-within { outline: 3px solid Highlight; }
+}
