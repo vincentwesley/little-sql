@@ -2,7 +2,8 @@
 
 ## Status
 - Status: In review
-- Updated: 2026-12-27
+- Updated: 2026-12-29
+- 29 Dec (builder, Inbox 548): on screens up to 760px the editor bar sticks to the top, and moving back with Shift+Tab from the results put Copy CSV, Download CSV and the query plan under it; everything below the bar now stops clear of it (scroll-margin-top in playground/style.css, guarded by playground/test/style.test.mjs). 200% text, reading-help spacing at 320px and a forward Tab walk found nothing.
 - 27 Dec (builder, Inbox 399): with a Windows contrast theme on, the SQL box showed no sign of having the keyboard; redrawn with the theme's own colours at the end of playground/style.css. Anything new that is only a background or a shadow needs a line there.
 - This session (24 Dec, builder): the two open drafts (#6 fuzz fixes, #7 foreign keys) are now one draft, so Vin merges once. Also (25 Dec): THIRD_PARTY_NOTICES.md is new, the README opens with the live link, the stage and a picture, Dependabot watches the GitHub Actions, and the playground page has a content security policy (its own files only; checked in Chromium with every sample database, a download and the results tab, no console errors). The README says the playground link opens once Pages is on.
 - Earlier (23 Dec, builder, past 1.0 at Vin's ask): foreign key enforcement in the engine (`PRAGMA foreign_keys`, deferred keys, every ON DELETE / ON UPDATE action, `foreign_key_list`, `foreign_key_check`, DROP TABLE of a parent), done the way SQLite's `fkey.c` does it (DECISIONS D50); new `scripts/fk-fuzz.sh` compares random foreign key workloads with sqlite3 (2,000 seeds identical); fixed three older UPDATE bugs the fuzzer found. Draft PR into #6's branch (engine only; the playground is the manager's). Earlier (21 Dec, manager): `.devpulse.json`; the playground accessibility fixes.

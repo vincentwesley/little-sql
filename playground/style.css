@@ -481,6 +481,9 @@ kbd:not(.keys) {
   }
   .editor-bar select { flex: 1 1 100%; max-width: none; }
   .editor-bar .spacer { display: none; }
+  /* The bar above stays at the top of the screen (about 102px tall here), so anything that gets the keyboard below it
+     stops clear of it instead of underneath (Shift+Tab back from the results used to hide Copy CSV behind it). */
+  #workspace :is(a, button, input, select, textarea, summary, [tabindex]):not(.editor-bar *) { scroll-margin-top: 7.5rem; }
   .editor-bar button { flex: 1; justify-content: center; min-height: 2.75rem; }
   kbd.keys { display: none; }
   .editor { height: 11rem; }
