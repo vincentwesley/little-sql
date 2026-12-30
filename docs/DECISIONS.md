@@ -711,3 +711,28 @@ bugs, fixed here: setting an INTEGER PRIMARY KEY to NULL now fails with
 "datatype mismatch", and an UPDATE OR REPLACE that removed a row another
 row then moved under starts from the row now at that key.
 
+
+## D51. Files the engine can read but not write open read-only; damaged files give errors
+
+A bug hunt with damaged and unusual files (30 December 2026) found that
+writing to an auto-vacuum or incremental-vacuum database (header offset 52
+non-zero) left its pointer-map pages stale: sqlite3 then reported "Bad ptr
+map entry" and "max rootpage disagrees with header". Keeping the pointer map
+in step on every page allocation, free and move is a feature this engine
+doesn't have, so such files now open read-only: reads work as before, and a
+write fails with "attempt to write a readonly database (it uses auto-vacuum,
+...)" and names the sqlite3 commands that turn auto-vacuum off. The same
+applies to a write version above 2, as in SQLite. VACUUM stays a no-op, so it
+cannot be used to convert the file here.
+
+Damaged files must give an error, never a crash, a hang or a huge memory
+request (the playground opens any file a visitor picks). Fixed: a header
+size beyond the end of the file is "corrupt" (as SQLite does when the size
+is trusted), which also bounds the integrity check's page table; a cell
+claiming a payload larger than the file is corrupt before any memory is
+reserved; a freelist trunk listing more leaves than fit on it, and cell
+pointers that make cells overlap, are corrupt instead of indexing past the
+page. Checked by mutating real sqlite3 files (page sizes 512 to 65536,
+auto-vacuum, UTF-16, WAL headers, overflow chains, WITHOUT ROWID): 52,000
+damaged files, each read, queried, integrity-checked and written to, with no
+crash, hang or allocation over 3 GB. Tests: `crates/littlesql/tests/damaged.rs`.

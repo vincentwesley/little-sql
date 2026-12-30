@@ -2,7 +2,8 @@
 
 ## Status
 - Status: In review
-- Updated: 2026-12-29
+- Updated: 2026-12-30
+- 30 Dec (builder, Inbox 621): bug hunt with damaged and unusual database files (52,000 mutated sqlite3 files: every page size, auto-vacuum, UTF-16, WAL headers, overflow chains). Writing to an auto-vacuum file broke its pointer map (sqlite3 called it corrupt): such files, and files with a newer write version, now open read-only with a plain reason (DECISIONS D51). Two crashes and three runaway memory requests on damaged files now give 'malformed' errors. Tests: `crates/littlesql/tests/damaged.rs` (fail on the old code). acceptance.sh: all 22 checks pass.
 - 29 Dec (builder, Inbox 548): on screens up to 760px the editor bar sticks to the top, and moving back with Shift+Tab from the results put Copy CSV, Download CSV and the query plan under it; everything below the bar now stops clear of it (scroll-margin-top in playground/style.css, guarded by playground/test/style.test.mjs). 200% text, reading-help spacing at 320px and a forward Tab walk found nothing.
 - 27 Dec (builder, Inbox 399): with a Windows contrast theme on, the SQL box showed no sign of having the keyboard; redrawn with the theme's own colours at the end of playground/style.css. Anything new that is only a background or a shadow needs a line there.
 - This session (24 Dec, builder): the two open drafts (#6 fuzz fixes, #7 foreign keys) are now one draft, so Vin merges once. Also (25 Dec): THIRD_PARTY_NOTICES.md is new, the README opens with the live link, the stage and a picture, Dependabot watches the GitHub Actions, and the playground page has a content security policy (its own files only; checked in Chromium with every sample database, a download and the results tab, no console errors). The README says the playground link opens once Pages is on.

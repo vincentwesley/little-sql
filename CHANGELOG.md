@@ -4,6 +4,14 @@
 
 **Engine:**
 
+- Fixed: writing to an auto-vacuum database broke its pointer map, so
+  sqlite3 reported the file as corrupt. Such files (and files with a newer
+  write version) now open read-only, with an error that says why and how
+  to turn auto-vacuum off (DECISIONS D51).
+- Fixed: some damaged files crashed the engine or asked for gigabytes of
+  memory (a header size past the end of the file, a cell claiming a huge
+  payload, a damaged freelist page, overlapping cells). They now give a
+  "database disk image is malformed" style error.
 - Foreign keys are enforced after `PRAGMA foreign_keys = ON`, as SQLite
   does: immediate and deferred keys (`DEFERRABLE INITIALLY DEFERRED`,
   `PRAGMA defer_foreign_keys`), every ON DELETE / ON UPDATE action

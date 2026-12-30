@@ -380,9 +380,7 @@ pub(crate) fn statement_target(db: &Database, stmt: &Stmt) -> Result<Rc<crate::p
 /// file-backed database to WAL mode on disk (see DECISIONS D12).
 fn prepare_file(pager: &Rc<crate::pager::Pager>) -> Result<()> {
     if !pager.is_writable() {
-        return Err(Error::Runtime(
-            "attempt to write a readonly database".into(),
-        ));
+        return Err(pager.readonly_error());
     }
     if pager.page_count() == 0 {
         let size = pager.page_size();

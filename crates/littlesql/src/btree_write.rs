@@ -245,6 +245,9 @@ impl Writer {
         let count = be32(&p1, 36);
         let t = self.pager.get(trunk)?;
         let n = be32(&t, 4) as usize;
+        if n > self.usable / 4 - 2 {
+            return corrupt(format!("freelist trunk page {trunk} lists {n} leaves"));
+        }
         let got = if n > 0 {
             // Take the last leaf listed on the trunk.
             let leaf = be32(&t, 8 + 4 * (n - 1));
@@ -884,6 +887,9 @@ impl Writer {
             let len = parse_cell(&page.data, off, kind, self.usable)?
                 .size
                 .max(MIN_CELL);
+            if len > content || content - len < ptrs + 2 * n {
+                return corrupt(format!("page {} cells overlap", page.pgno));
+            }
             content -= len;
             buf[content..content + len].copy_from_slice(&page.data[off..off + len]);
             buf[ptrs + 2 * j..ptrs + 2 * j + 2].copy_from_slice(&(content as u16).to_be_bytes());
