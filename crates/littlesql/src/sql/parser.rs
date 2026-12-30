@@ -1237,6 +1237,7 @@ impl<'a> Parser<'a> {
         }
         let with = self.with_clause()?;
         let mut body = self.select_term()?;
+        let mut terms = 1;
         loop {
             let op = if self.eat_kw("UNION") {
                 if self.eat_kw("ALL") {
@@ -1251,6 +1252,12 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            // SQLite's SQLITE_MAX_COMPOUND_SELECT: past it the plan's
+            // recursion could run out of stack (in the playground too).
+            terms += 1;
+            if terms > 500 {
+                return Err(Error::Parse("too many terms in compound SELECT".into()));
+            }
             let right = self.select_term()?;
             body = SelectBody::Compound {
                 op,
@@ -1471,7 +1478,16 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------------- expressions
 
     pub fn expr(&mut self) -> Result<Expr> {
-        self.expr_bp(0)
+        let e = self.expr_bp(0)?;
+        // `a + b + c + ...` and other operator chains are parsed in a loop,
+        // so only the tree's height stops them overflowing the stack later
+        // (the browser build has a small stack). SQLite's limit.
+        if taller_than(&e, MAX_EXPR_HEIGHT) {
+            return Err(Error::Parse(format!(
+                "expression tree is too large (maximum depth {MAX_EXPR_HEIGHT})"
+            )));
+        }
+        Ok(e)
     }
 
     /// Precedence of the infix operator at the cursor, if there is one.
@@ -2102,6 +2118,19 @@ impl<'a> Parser<'a> {
             over,
         })
     }
+}
+
+/// SQLite's SQLITE_MAX_EXPR_DEPTH.
+const MAX_EXPR_HEIGHT: usize = 1000;
+
+/// Whether `e` is more than `max` levels tall. Recurses at most `max` deep.
+fn taller_than(e: &Expr, max: usize) -> bool {
+    if max == 0 {
+        return true;
+    }
+    let mut tall = false;
+    for_each_child(e, &mut |c| tall = tall || taller_than(c, max - 1));
+    tall
 }
 
 #[cfg(test)]

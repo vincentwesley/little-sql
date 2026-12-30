@@ -12,6 +12,13 @@
   memory (a header size past the end of the file, a cell claiming a huge
   payload, a damaged freelist page, overlapping cells). They now give a
   "database disk image is malformed" style error.
+- Fixed: odd SQL could hang the playground, ask for gigabytes of memory or
+  crash it: results past 1 GB (`group_concat`, `||`, `replace`, `hex` and
+  others), 100,000-term `UNION ALL`, very long `a + b + c ...` chains, and a
+  mistake inside many nested FROM-subqueries (2^n work). SQLite's limits and
+  messages now apply: "string or blob too big", "too many terms in compound
+  SELECT", "expression tree is too large (maximum depth 1000)" (DECISIONS
+  D52). `hex` is about 15 times faster.
 - Foreign keys are enforced after `PRAGMA foreign_keys = ON`, as SQLite
   does: immediate and deferred keys (`DEFERRABLE INITIALLY DEFERRED`,
   `PRAGMA defer_foreign_keys`), every ON DELETE / ON UPDATE action

@@ -10,6 +10,24 @@ pub type ScalarFn = fn(&[Value]) -> Result<Value>;
 
 /// Look up a scalar function. `Ok(None)` means there is no function with
 /// that name; an error means the name exists but not with `nargs` arguments.
+/// Longest string or blob a value may hold, as SQLite's default
+/// SQLITE_MAX_LENGTH: anything longer is "string or blob too big".
+pub const MAX_LENGTH: usize = 1_000_000_000;
+
+/// The error for a result longer than [`MAX_LENGTH`].
+pub fn too_big() -> Error {
+    Error::Runtime("string or blob too big".into())
+}
+
+/// Bytes a text or blob value holds (0 for other values).
+pub fn value_len(v: &Value) -> usize {
+    match v {
+        Value::Text(t) => t.len(),
+        Value::Blob(b) => b.len(),
+        _ => 0,
+    }
+}
+
 pub fn lookup_scalar(name: &str, nargs: usize) -> Result<Option<ScalarFn>> {
     // (name, min args, max args, implementation)
     const N: usize = usize::MAX;
@@ -321,6 +339,13 @@ fn f_replace(a: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let to = text_arg(&a[2]);
+    if to.len() > from.len() {
+        // Count first: the result must not be built past the limit.
+        let grows = s.matches(from.as_str()).count() as u64 * (to.len() - from.len()) as u64;
+        if s.len() as u64 + grows > MAX_LENGTH as u64 {
+            return Err(too_big());
+        }
+    }
     Ok(Value::text(s.replace(&from, &to)))
 }
 
@@ -580,9 +605,16 @@ fn f_hex(a: &[Value]) -> Result<Value> {
         Value::Blob(b) => b.to_vec(),
         v => crate::value::text_bytes(&v.to_text()),
     };
-    Ok(Value::text(
-        bytes.iter().map(|b| format!("{b:02X}")).collect::<String>(),
-    ))
+    if bytes.len() > MAX_LENGTH / 2 {
+        return Err(too_big());
+    }
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in &bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    Ok(Value::text(out))
 }
 
 /// `unhex(X [, Y])`: the blob spelled by the hex digits of X, NULL if X
@@ -611,15 +643,23 @@ fn f_unhex(a: &[Value]) -> Result<Value> {
 }
 
 fn f_quote(a: &[Value]) -> Result<Value> {
+    let grows = match &a[0] {
+        Value::Blob(b) => b.len() as u64 * 2 + 3,
+        Value::Text(s) => s.len() as u64 + s.matches('\'').count() as u64 + 2,
+        _ => 0,
+    };
+    if grows > MAX_LENGTH as u64 {
+        return Err(too_big());
+    }
     Ok(Value::text(match &a[0] {
         Value::Null => "NULL".to_string(),
         Value::Int(i) => i.to_string(),
         Value::Real(r) => quote_real(*r),
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
-        Value::Blob(b) => format!(
-            "X'{}'",
-            b.iter().map(|b| format!("{b:02X}")).collect::<String>()
-        ),
+        Value::Blob(_) => match f_hex(a)? {
+            Value::Text(h) => format!("X'{h}'"),
+            _ => unreachable!("hex() always gives text"),
+        },
     }))
 }
 
@@ -913,6 +953,11 @@ fn f_sign(a: &[Value]) -> Result<Value> {
 }
 
 fn f_concat(a: &[Value]) -> Result<Value> {
+    if a.iter().map(|v| value_len(v).max(24) as u64).sum::<u64>() > MAX_LENGTH as u64
+        && a.iter().map(|v| v.to_text().len() as u64).sum::<u64>() > MAX_LENGTH as u64
+    {
+        return Err(too_big());
+    }
     Ok(Value::text(
         a.iter().map(|v| v.to_text()).collect::<String>(),
     ))
@@ -930,6 +975,11 @@ fn f_concat_ws(a: &[Value]) -> Result<Value> {
         .map(|v| v.to_text())
         .filter(|t| !t.is_empty())
         .collect();
+    let total = parts.iter().map(|p| p.len() as u64).sum::<u64>()
+        + sep.len() as u64 * parts.len().saturating_sub(1) as u64;
+    if total > MAX_LENGTH as u64 {
+        return Err(too_big());
+    }
     Ok(Value::text(parts.join(&sep)))
 }
 
@@ -1503,6 +1553,9 @@ pub struct AggState {
     overflow: bool,
     best: Option<Value>,
     text: Option<String>,
+    /// group_concat's result passed [`MAX_LENGTH`]: it stops growing and
+    /// `finish` fails, as SQLite does.
+    too_long: bool,
     distinct: Option<HashSet<Vec<u8>>>,
     coll: Collation,
 }
@@ -1518,6 +1571,7 @@ impl AggState {
             overflow: false,
             best: None,
             text: None,
+            too_long: false,
             distinct: if distinct { Some(HashSet::new()) } else { None },
             coll,
         }
@@ -1528,6 +1582,12 @@ impl AggState {
     /// Whether a min()/max() has taken a value yet.
     pub fn has_best(&self) -> bool {
         self.best.is_some()
+    }
+
+    /// group_concat's result passed [`MAX_LENGTH`]: the statement fails now,
+    /// without reading the rest of its rows.
+    pub fn too_long(&self) -> bool {
+        self.too_long
     }
 
     pub fn step(&mut self, args: &[Value]) -> bool {
@@ -1549,6 +1609,12 @@ impl AggState {
             match crate::json::from_sql(last) {
                 Ok(j) => crate::json::write(&j, &mut item),
                 Err(_) => self.overflow = true,
+            }
+            let have = self.text.as_ref().map_or(0, |t| t.len() + 1);
+            if self.too_long || have + item.len() + 2 > MAX_LENGTH {
+                self.too_long = true;
+                self.text = None;
+                return false;
             }
             let t = self.text.get_or_insert_with(String::new);
             if self.count > 0 {
@@ -1622,12 +1688,19 @@ impl AggState {
                     Some(s) => s.to_text(),
                     None => ",".to_string(),
                 };
+                let v = v.to_text();
+                let have = self.text.as_ref().map_or(0, |t| t.len() + sep.len());
+                if self.too_long || have + v.len() > MAX_LENGTH {
+                    self.too_long = true;
+                    self.text = None;
+                    return false;
+                }
                 match &mut self.text {
                     Some(t) => {
                         t.push_str(&sep);
-                        t.push_str(&v.to_text());
+                        t.push_str(&v);
                     }
-                    None => self.text = Some(v.to_text()),
+                    None => self.text = Some(v),
                 }
             }
             AggFunc::Count
@@ -1639,6 +1712,9 @@ impl AggState {
     }
 
     pub fn finish(&self) -> Result<Value> {
+        if self.too_long {
+            return Err(too_big());
+        }
         Ok(match self.func {
             AggFunc::JsonGroupArray | AggFunc::JsonGroupObject => {
                 if self.overflow {

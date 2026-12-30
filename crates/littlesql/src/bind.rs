@@ -168,6 +168,9 @@ pub struct Binder<'a> {
     aggs: Vec<AggFrame>,
     wins: Vec<WinScope>,
     view_depth: usize,
+    /// Set when an error came from the ordinary (materializing) path, so a
+    /// flattening attempt above it reports it instead of falling back.
+    ordinary_err: bool,
     /// Nesting depth of SELECTs being bound.
     query_depth: usize,
     /// Set when the last name resolved to a flattened view's column (its
@@ -408,6 +411,7 @@ impl<'a> Binder<'a> {
             aggs: Vec::new(),
             wins: Vec::new(),
             view_depth: 0,
+            ordinary_err: false,
             query_depth: 0,
             virt_hit: None,
             indexed: HashMap::new(),
@@ -1210,6 +1214,7 @@ impl<'a> Binder<'a> {
         let saved_ctes = self.ctes.split_off(keep_ctes.min(self.ctes.len()));
         let saved_aggs = std::mem::take(&mut self.aggs);
         self.view_depth += 1;
+        self.ordinary_err = false;
         let attempt = with_fixed_db(view_file, || {
             self.flatten_body(core, items, bound, &rename, &name)
         });
@@ -1219,6 +1224,10 @@ impl<'a> Binder<'a> {
         self.aggs = saved_aggs;
         match attempt {
             Ok(Some(src)) => Ok(Some(src)),
+            // A nested subquery failed on the ordinary path too, so falling
+            // back here would fail the same way after binding everything
+            // again (2^n work for n levels): report it now.
+            Err(e) if self.ordinary_err => Err(e),
             // Not flattenable after all, or an error the ordinary path will
             // report: undo and fall back.
             _ => {
@@ -1487,7 +1496,9 @@ impl<'a> Binder<'a> {
                     continue;
                 }
             }
-            let (mut item, src) = self.resolve_source(fi)?;
+            let (mut item, src) = self.resolve_source(fi).inspect_err(|_| {
+                self.ordinary_err = true;
+            })?;
             let idx = items.len();
             let mut left_on = None;
             match fi.join {

@@ -736,3 +736,30 @@ page. Checked by mutating real sqlite3 files (page sizes 512 to 65536,
 auto-vacuum, UTF-16, WAL headers, overflow chains, WITHOUT ROWID): 52,000
 damaged files, each read, queried, integrity-checked and written to, with no
 crash, hang or allocation over 3 GB. Tests: `crates/littlesql/tests/damaged.rs`.
+
+## D52. SQLite's size and depth limits, so odd SQL gives an error
+
+The playground runs whatever a visitor types, half-typed or not, in a
+browser tab with a 1 MB stack. A bug hunt (30 December 2026: 220,000 mutated
+statements from the shell scripts, plus hand-made extremes) found SQL that
+hung the tab, asked for gigabytes or overflowed the stack. Little SQL now
+keeps SQLite's default limits, with SQLite's messages:
+
+- Results longer than 1,000,000,000 bytes (SQLITE_MAX_LENGTH) are "string or
+  blob too big": `||`, `replace`, `hex`, `quote`, `concat`, `concat_ws`,
+  `group_concat`, `json_group_array` and `json_group_object` check before
+  they build (group_concat used to grow to 10 GB; `hex` also builds its text
+  from a table now, about 15 times faster).
+- A compound SELECT with more than 500 terms is refused
+  (SQLITE_MAX_COMPOUND_SELECT); 100,000 `UNION ALL` terms overflowed the
+  stack.
+- An expression more than 1000 levels tall is refused (SQLITE_MAX_EXPR_DEPTH).
+  Operator chains such as `1 + 1 + ...` parse in a loop, so only the tree's
+  height stopped them overflowing the stack when the query ran.
+
+One fault was the engine's own: when flattening a FROM-subquery failed, the
+binder fell back to materializing it and bound it again, so n nested
+subqueries with an error inside (a misspelt column, or nesting past the
+limit) took 2^n tries before the error (30 levels: minutes). An error that
+came from the ordinary path is now reported at once. Tests:
+`crates/littlesql/tests/limits.rs` (each fails or hangs on the old code).

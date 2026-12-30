@@ -848,6 +848,9 @@ impl<'a> Exec<'a> {
                     let st = &mut groups[gi].states[ci];
                     let had_best = st.has_best();
                     let took = st.step(&args);
+                    if st.too_long() {
+                        return Err(crate::func::too_big());
+                    }
                     if Some(ci) == hit_call {
                         // A NULL argument skips the reload only once a
                         // value has been seen.
@@ -1487,6 +1490,9 @@ impl<'a> Exec<'a> {
                     let st = &mut g.states[ci];
                     let had_best = st.has_best();
                     let took = st.step(&args);
+                    if st.too_long() {
+                        return Err(crate::func::too_big());
+                    }
                     if Some(ci) == hit_call {
                         snapshot = took || (args[0].is_null() && !had_best);
                     }
@@ -2217,6 +2223,13 @@ impl<'a> Exec<'a> {
             Expr::Arith(op, a, b) => {
                 let l = self.eval(a)?;
                 let r = self.eval(b)?;
+                if *op == BinaryOp::Concat
+                    && crate::func::value_len(&l).max(24) + crate::func::value_len(&r).max(24)
+                        > crate::func::MAX_LENGTH
+                    && l.to_text().len() + r.to_text().len() > crate::func::MAX_LENGTH
+                {
+                    return Err(crate::func::too_big());
+                }
                 arith(*op, &l, &r)
             }
             Expr::And(a, b) => {
@@ -2428,7 +2441,11 @@ impl<'a> Exec<'a> {
                 for a in args {
                     vals.push(self.eval(a)?);
                 }
-                f(&vals)?
+                let v = f(&vals)?;
+                if crate::func::value_len(&v) > crate::func::MAX_LENGTH {
+                    return Err(crate::func::too_big());
+                }
+                v
             }
             Expr::Subquery(sub) => {
                 let cacheable = sub.outer_refs.is_empty();
