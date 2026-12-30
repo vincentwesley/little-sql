@@ -1,7 +1,7 @@
 {
  "reference": "sqlite3 3.45.1",
  "engine": "littlesql 0.1.0",
- "date": "2026-11-22",
+ "date": "2026-12-22",
  "suites": [
   {
    "suite": "sqllogictest full corpus",
@@ -796,11 +796,11 @@
    "mode": "read",
    "engine": "littlesql 0.1.0",
    "reference": "sqlite3 3.45.1",
-   "files": 21,
+   "files": 22,
    "total": {
-    "pass": 443,
+    "pass": 461,
     "fail": 0,
-    "scored": 443,
+    "scored": 461,
     "pass_rate": 100,
     "not_applicable": 0,
     "setup": 0
@@ -942,6 +942,16 @@
      "pass": 31,
      "fail": 0,
      "scored": 31,
+     "pass_rate": 100,
+     "not_applicable": 0,
+     "setup": 0
+    },
+    {
+     "name": "regressions",
+     "files": 1,
+     "pass": 18,
+     "fail": 0,
+     "scored": 18,
      "pass_rate": 100,
      "not_applicable": 0,
      "setup": 0

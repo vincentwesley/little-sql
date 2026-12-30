@@ -442,6 +442,12 @@ pub fn hash_key(v: &Value, coll: Collation, out: &mut Vec<u8>) {
             out.push(1);
             out.extend_from_slice(&i.to_be_bytes());
         }
+        // -2^63 as a real equals the integer i64::MIN, which
+        // real_to_int_if_exact leaves as a real.
+        Value::Real(r) if *r == -9223372036854775808.0 => {
+            out.push(1);
+            out.extend_from_slice(&i64::MIN.to_be_bytes());
+        }
         Value::Real(r) => match real_to_int_if_exact(*r) {
             Value::Int(i) => {
                 out.push(1);

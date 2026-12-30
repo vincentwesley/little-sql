@@ -30,7 +30,7 @@ These are known and documented, and deliberately not pursued:
 
 - SQLite's cost model for joins (joins use simpler heuristics; the answers
   are the same, only some plans differ).
-- `jsonb_*` functions, other virtual tables, foreign key enforcement.
+- `jsonb_*` functions, other virtual tables.
 - min/max index seeks, SQLite's WHERE constant rewriting.
 - Multi-process file locking, and SQLite-level speed (a bytecode VM).
 
@@ -40,3 +40,7 @@ Each is listed in the README's limits and in HANDOVER.
 
 Maintenance only: fix a reported bug if one comes in. Anything else would
 start a new, separately scoped project.
+
+The owner has since asked for work past 1.0 (December 2026). Done so far:
+foreign key enforcement (DECISIONS D50), taken off the "Out of scope" list
+above.

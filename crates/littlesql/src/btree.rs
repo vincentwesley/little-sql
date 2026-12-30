@@ -231,9 +231,18 @@ pub fn read_payload(pager: &Pager, page: &PageRef, cell: &Cell) -> Result<Payloa
             len: cell.local_len,
         });
     }
+    let usable = pager.usable_size();
+    // The size comes from the file: a damaged one can claim far more than
+    // the overflow pages could hold, so reserve no more than they can.
+    let most = cell.local_len as u64 + pager.page_count() as u64 * (usable as u64 - 4);
+    if cell.payload_size as u64 > most {
+        return corrupt(format!(
+            "page {} cell claims a {}-byte payload, more than the file holds",
+            page.pgno, cell.payload_size
+        ));
+    }
     let mut out = Vec::with_capacity(cell.payload_size);
     out.extend_from_slice(&page.data[cell.local_off..cell.local_off + cell.local_len]);
-    let usable = pager.usable_size();
     let mut next = cell.overflow;
     let mut hops = 0;
     while out.len() < cell.payload_size {

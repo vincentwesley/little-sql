@@ -162,10 +162,16 @@ select5's 64-table joins plan instantly.
 
 ## D17. Bare columns follow SQLite's row choice
 
-In `SELECT a, b FROM t GROUP BY a`, `b` comes from the last row of the group
-when the engine hashes groups (SQLite sorts and keeps the last row), from the
-first row when groups stream from an index in order (as SQLite does), and
-from the row that set the value of a lone `min()`/`max()`. *Why:* SQLite
+In `SELECT a, b FROM t GROUP BY a`, `b` comes from the first row of the
+group, whether the engine hashes groups (SQLite sorts them, ties in insertion
+order, and keeps the group's first row) or groups stream from an index in
+order. With a `min()` or `max()` in the query (other aggregates beside it
+do not matter) they come from the last row that the last such call took as
+its new value, as SQLite's documented bare-column rule says. The
+same row gives the value shown for a GROUP BY expression whose rows compare
+equal but differ in type (`1` and `1.0`). (Until 22 Dec 2026 the hashed case
+kept the last row; comparison fuzzing against sqlite3 3.45.1 showed SQLite
+keeps the first.) *Why:* SQLite
 documents the value as arbitrary but programs depend on its actual choice;
 the differential suite checks it.
 
@@ -241,7 +247,8 @@ SQLite's for everything the evidence tests use.
 - TEMP tables and TEMP triggers are rejected; TEMP views are kept in the
   connection and never written to the file.
 - Foreign keys are parsed and not enforced, which is SQLite's own default
-  (`PRAGMA foreign_keys` is off unless a program turns it on).
+  (`PRAGMA foreign_keys` is off unless a program turns it on). Enforcement
+  came later, past 1.0: see D50.
 - Writing to a table with an expression or partial index is refused,
   because the index could not be kept up to date.
 - `ALTER TABLE`, savepoints, `VACUUM` and `RAISE()` are not implemented;
@@ -667,3 +674,92 @@ nothing and stops at an unknown conversion; `quote()` writes all decoded
 digits when 15 do not hold the value; `likelihood()` wants a float literal;
 `coalesce`, `ifnull` and `iif` evaluate lazily. Copying the quirks keeps
 answers identical, which is the point of the project.
+
+## D50. Foreign keys follow SQLite's counters, not a check per row
+
+Added past 1.0 at the owner's request (December 2026). With `PRAGMA
+foreign_keys = ON`, Little SQL does what SQLite's `fkey.c` does instead of
+checking each row as it is written: a child row with no parent, or a parent
+removed while child rows still point at it, adds one to a counter; the
+matching repair subtracts one (only while the counter is above zero).
+Immediate keys use a counter that must be zero when the statement ends,
+deferred keys (`DEFERRABLE INITIALLY DEFERRED`, or every key while
+`defer_foreign_keys` is on) one that must be zero at COMMIT, so a statement
+or transaction may break a key for a while and repair it. ON DELETE and ON
+UPDATE actions run as ordinary DELETE and UPDATE statements on the child
+table, which fires its triggers and cascades further; RESTRICT fails at
+once, deferred or not (only `defer_foreign_keys` holds it back). The errors
+SQLite raises while preparing a statement (a missing parent table, a parent
+key that is not unique: "foreign key mismatch") are raised before anything
+changes, following the actions to the tables they would change. DROP TABLE
+of a parent first empties it without triggers, as SQLite does.
+
+SQLite's quirks are copied because the answers must match: a one-row INSERT
+fails an immediate key at once, and what that row added to the deferred
+counter stays; statements that read tables in autocommit (SELECT,
+`foreign_key_check`, `integrity_check`) switch `defer_foreign_keys` off
+again; an UPDATE that touches a foreign key column, or changes a column of
+the index it scans, visits its rows in rowid order (SQLite's two-pass
+update), which also fixed a multi-row `UPDATE ... SET id = id + 1` that
+failed where SQLite succeeds. Lookups are SELECTs against the parent or
+child table, so an index on the key is used.
+
+Checked with `scripts/fk-fuzz.sh` (random workloads through both engines:
+output, errors and `.dump` compared) on 2,000 seeds, and with
+`tests/shell/foreign_keys*.sql`. The fuzzing also found two older UPDATE
+bugs, fixed here: setting an INTEGER PRIMARY KEY to NULL now fails with
+"datatype mismatch", and an UPDATE OR REPLACE that removed a row another
+row then moved under starts from the row now at that key.
+
+
+## D51. Files the engine can read but not write open read-only; damaged files give errors
+
+A bug hunt with damaged and unusual files (30 December 2026) found that
+writing to an auto-vacuum or incremental-vacuum database (header offset 52
+non-zero) left its pointer-map pages stale: sqlite3 then reported "Bad ptr
+map entry" and "max rootpage disagrees with header". Keeping the pointer map
+in step on every page allocation, free and move is a feature this engine
+doesn't have, so such files now open read-only: reads work as before, and a
+write fails with "attempt to write a readonly database (it uses auto-vacuum,
+...)" and names the sqlite3 commands that turn auto-vacuum off. The same
+applies to a write version above 2, as in SQLite. VACUUM stays a no-op, so it
+cannot be used to convert the file here.
+
+Damaged files must give an error, never a crash, a hang or a huge memory
+request (the playground opens any file a visitor picks). Fixed: a header
+size beyond the end of the file is "corrupt" (as SQLite does when the size
+is trusted), which also bounds the integrity check's page table; a cell
+claiming a payload larger than the file is corrupt before any memory is
+reserved; a freelist trunk listing more leaves than fit on it, and cell
+pointers that make cells overlap, are corrupt instead of indexing past the
+page. Checked by mutating real sqlite3 files (page sizes 512 to 65536,
+auto-vacuum, UTF-16, WAL headers, overflow chains, WITHOUT ROWID): 52,000
+damaged files, each read, queried, integrity-checked and written to, with no
+crash, hang or allocation over 3 GB. Tests: `crates/littlesql/tests/damaged.rs`.
+
+## D52. SQLite's size and depth limits, so odd SQL gives an error
+
+The playground runs whatever a visitor types, half-typed or not, in a
+browser tab with a 1 MB stack. A bug hunt (30 December 2026: 220,000 mutated
+statements from the shell scripts, plus hand-made extremes) found SQL that
+hung the tab, asked for gigabytes or overflowed the stack. Little SQL now
+keeps SQLite's default limits, with SQLite's messages:
+
+- Results longer than 1,000,000,000 bytes (SQLITE_MAX_LENGTH) are "string or
+  blob too big": `||`, `replace`, `hex`, `quote`, `concat`, `concat_ws`,
+  `group_concat`, `json_group_array` and `json_group_object` check before
+  they build (group_concat used to grow to 10 GB; `hex` also builds its text
+  from a table now, about 15 times faster).
+- A compound SELECT with more than 500 terms is refused
+  (SQLITE_MAX_COMPOUND_SELECT); 100,000 `UNION ALL` terms overflowed the
+  stack.
+- An expression more than 1000 levels tall is refused (SQLITE_MAX_EXPR_DEPTH).
+  Operator chains such as `1 + 1 + ...` parse in a loop, so only the tree's
+  height stopped them overflowing the stack when the query ran.
+
+One fault was the engine's own: when flattening a FROM-subquery failed, the
+binder fell back to materializing it and bound it again, so n nested
+subqueries with an error inside (a misspelt column, or nesting past the
+limit) took 2^n tries before the error (30 levels: minutes). An error that
+came from the ordinary path is now reported at once. Tests:
+`crates/littlesql/tests/limits.rs` (each fails or hangs on the old code).

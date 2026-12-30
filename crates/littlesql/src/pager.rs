@@ -36,6 +36,10 @@ pub struct DbHeader {
     pub schema_format: u32,
     pub encoding: TextEncoding,
     pub version_valid_for: u32,
+    /// Page number of the largest root b-tree page (offset 52). Non-zero
+    /// means the file uses auto-vacuum or incremental vacuum, so it has
+    /// pointer-map pages that every write must keep up to date.
+    pub largest_root_page: u32,
 }
 
 fn be32(b: &[u8], off: usize) -> u32 {
@@ -73,6 +77,7 @@ impl DbHeader {
             schema_format: be32(b, 44),
             encoding,
             version_valid_for: be32(b, 92),
+            largest_root_page: be32(b, 52),
         })
     }
 }
@@ -106,6 +111,9 @@ pub struct Pager {
     /// Database size in pages as of the last commit.
     committed_pages: Cell<u32>,
     writable: bool,
+    /// Why a file opened for writing is still read-only (a format feature
+    /// this engine can read but not keep correct when writing).
+    readonly_reason: Option<String>,
     pub stats: PagerStats,
 }
 
@@ -133,6 +141,8 @@ impl Pager {
         let mut encoding = TextEncoding::Utf8;
         let mut reserved = 0u32;
         let mut n_pages = 0u32;
+        let mut file_pages = 0u32;
+        let mut readonly_reason = None;
         if len > 0 {
             let mut hdr = [0u8; HEADER_SIZE];
             if db.read_at(0, &mut hdr)? < HEADER_SIZE {
@@ -145,10 +155,22 @@ impl Pager {
                     h.read_version
                 )));
             }
+            if h.largest_root_page != 0 {
+                // Writing would leave the pointer map stale, which SQLite
+                // reports as corruption (DECISIONS D51).
+                readonly_reason = Some(
+                    "it uses auto-vacuum, which Little SQL can read but not write; \
+                     sqlite3 can turn it off: PRAGMA auto_vacuum = NONE; VACUUM;"
+                        .to_string(),
+                );
+            } else if h.write_version > 2 {
+                readonly_reason = Some(format!("file format write version {}", h.write_version));
+            }
             page_size = h.page_size;
             encoding = h.encoding;
             reserved = h.reserved as u32;
             let by_len = len.div_ceil(page_size as u64) as u32;
+            file_pages = by_len;
             n_pages = if h.db_size != 0 && h.change_counter == h.version_valid_for {
                 h.db_size
             } else {
@@ -173,6 +195,14 @@ impl Pager {
                 }
             }
         }
+        let wal_size = wal.as_ref().and_then(|w| w.committed_db_size());
+        if wal_size.is_none() && n_pages > file_pages {
+            // As SQLite does: a header that claims more pages than the file
+            // holds means the file was cut short (or the header is damaged).
+            return corrupt(format!(
+                "the header says the database has {n_pages} pages but the file holds {file_pages}"
+            ));
+        }
         Ok(Pager {
             db: RefCell::new(db),
             wal: RefCell::new(wal),
@@ -184,7 +214,8 @@ impl Pager {
             dirty: RefCell::new(BTreeMap::new()),
             n_pages: Cell::new(n_pages),
             committed_pages: Cell::new(n_pages),
-            writable,
+            writable: writable && readonly_reason.is_none(),
+            readonly_reason,
             stats: PagerStats::default(),
         })
     }
@@ -254,13 +285,19 @@ impl Pager {
         Ok(page)
     }
 
+    /// The error a write to a read-only file gives.
+    pub fn readonly_error(&self) -> Error {
+        match &self.readonly_reason {
+            Some(why) => Error::Runtime(format!("attempt to write a readonly database ({why})")),
+            None => Error::Runtime("attempt to write a readonly database".into()),
+        }
+    }
+
     fn require_writable(&self) -> Result<()> {
         if self.writable {
             Ok(())
         } else {
-            Err(Error::Runtime(
-                "attempt to write a readonly database".into(),
-            ))
+            Err(self.readonly_error())
         }
     }
 

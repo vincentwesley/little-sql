@@ -2,7 +2,40 @@
 
 ## [Unreleased]
 
-**Playground** (the engine is unchanged):
+**Engine:**
+
+- Fixed: writing to an auto-vacuum database broke its pointer map, so
+  sqlite3 reported the file as corrupt. Such files (and files with a newer
+  write version) now open read-only, with an error that says why and how
+  to turn auto-vacuum off (DECISIONS D51).
+- Fixed: some damaged files crashed the engine or asked for gigabytes of
+  memory (a header size past the end of the file, a cell claiming a huge
+  payload, a damaged freelist page, overlapping cells). They now give a
+  "database disk image is malformed" style error.
+- Fixed: odd SQL could hang the playground, ask for gigabytes of memory or
+  crash it: results past 1 GB (`group_concat`, `||`, `replace`, `hex` and
+  others), 100,000-term `UNION ALL`, very long `a + b + c ...` chains, and a
+  mistake inside many nested FROM-subqueries (2^n work). SQLite's limits and
+  messages now apply: "string or blob too big", "too many terms in compound
+  SELECT", "expression tree is too large (maximum depth 1000)" (DECISIONS
+  D52). `hex` is about 15 times faster.
+- Foreign keys are enforced after `PRAGMA foreign_keys = ON`, as SQLite
+  does: immediate and deferred keys (`DEFERRABLE INITIALLY DEFERRED`,
+  `PRAGMA defer_foreign_keys`), every ON DELETE / ON UPDATE action
+  (CASCADE, SET NULL, SET DEFAULT, RESTRICT, NO ACTION), keys on several
+  columns and on WITHOUT ROWID tables, tables that refer to themselves,
+  DROP TABLE of a parent, and SQLite's "foreign key mismatch" errors.
+  New pragmas: `foreign_keys`, `defer_foreign_keys`, `foreign_key_list`
+  (also as `pragma_foreign_key_list`) and `foreign_key_check`. Compared
+  with sqlite3 by a new fuzzer, `scripts/fk-fuzz.sh` (DECISIONS D50).
+- Fixed: `UPDATE t SET id = NULL` on an INTEGER PRIMARY KEY now fails with
+  "datatype mismatch" (it kept the old value); an UPDATE that changes a
+  column of the index it scans visits rows in rowid order, as SQLite does
+  (`UPDATE t SET id = id + 1` no longer fails on a UNIQUE `id`); UPDATE OR
+  REPLACE starts from the row now at a key when an earlier row of the same
+  statement moved there.
+
+**Playground:**
 
 - Three made-up sample databases next to the HDB demo: Kopitiam orders,
   Library loans and School grades, each with its own examples. They are

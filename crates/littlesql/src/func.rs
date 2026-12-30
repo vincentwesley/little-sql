@@ -10,6 +10,24 @@ pub type ScalarFn = fn(&[Value]) -> Result<Value>;
 
 /// Look up a scalar function. `Ok(None)` means there is no function with
 /// that name; an error means the name exists but not with `nargs` arguments.
+/// Longest string or blob a value may hold, as SQLite's default
+/// SQLITE_MAX_LENGTH: anything longer is "string or blob too big".
+pub const MAX_LENGTH: usize = 1_000_000_000;
+
+/// The error for a result longer than [`MAX_LENGTH`].
+pub fn too_big() -> Error {
+    Error::Runtime("string or blob too big".into())
+}
+
+/// Bytes a text or blob value holds (0 for other values).
+pub fn value_len(v: &Value) -> usize {
+    match v {
+        Value::Text(t) => t.len(),
+        Value::Blob(b) => b.len(),
+        _ => 0,
+    }
+}
+
 pub fn lookup_scalar(name: &str, nargs: usize) -> Result<Option<ScalarFn>> {
     // (name, min args, max args, implementation)
     const N: usize = usize::MAX;
@@ -166,10 +184,11 @@ fn f_coalesce(a: &[Value]) -> Result<Value> {
 }
 
 fn f_nullif(a: &[Value]) -> Result<Value> {
-    if !a[0].is_null()
-        && !a[1].is_null()
-        && a[0].compare(&a[1], Collation::Binary) == Ordering::Equal
-    {
+    nullif_in(a, Collation::Binary)
+}
+
+fn nullif_in(a: &[Value], coll: Collation) -> Result<Value> {
+    if !a[0].is_null() && !a[1].is_null() && a[0].compare(&a[1], coll) == Ordering::Equal {
         Ok(Value::Null)
     } else {
         Ok(a[0].clone())
@@ -299,12 +318,33 @@ fn f_rtrim(a: &[Value]) -> Result<Value> {
 }
 
 fn f_replace(a: &[Value]) -> Result<Value> {
-    if a.iter().any(|v| v.is_null()) {
+    // SQLite's replaceFunc checks in this order: a NULL string or pattern
+    // gives NULL; an empty pattern (as a C string, so one that starts with
+    // a NUL byte too) returns the first argument unchanged, even when the
+    // replacement is NULL; only then does a NULL replacement give NULL.
+    if a[0].is_null() || a[1].is_null() {
         return Ok(Value::Null);
     }
-    let (s, from, to) = (text_arg(&a[0]), text_arg(&a[1]), text_arg(&a[2]));
-    if from.is_empty() {
-        return Ok(Value::text(s));
+    let (s, from) = (text_arg(&a[0]), text_arg(&a[1]));
+    if from.is_empty() || from.starts_with('\0') {
+        // SQLite hands back the argument itself: a number keeps its type
+        // (typeof(replace(1, '', 'x')) is integer); a blob was turned into
+        // text by reading it as text first.
+        return Ok(match &a[0] {
+            Value::Blob(_) => Value::text(s),
+            other => other.clone(),
+        });
+    }
+    if a[2].is_null() {
+        return Ok(Value::Null);
+    }
+    let to = text_arg(&a[2]);
+    if to.len() > from.len() {
+        // Count first: the result must not be built past the limit.
+        let grows = s.matches(from.as_str()).count() as u64 * (to.len() - from.len()) as u64;
+        if s.len() as u64 + grows > MAX_LENGTH as u64 {
+            return Err(too_big());
+        }
     }
     Ok(Value::text(s.replace(&from, &to)))
 }
@@ -464,6 +504,21 @@ pub(crate) fn fmt_float(x: f64, conv: char, prec: usize, bang: bool, alt: bool) 
     } else {
         fp_round(d0, point0, round, max)
     };
+    fmt_digits(d, point, x == 0.0, conv, prec, bang, alt)
+}
+
+/// Lay out decoded digits `d` (the decimal point after `point` of them) as
+/// `%f`, `%e` or `%g`.
+fn fmt_digits(
+    d: Vec<u8>,
+    point: i32,
+    zero: bool,
+    conv: char,
+    prec: usize,
+    bang: bool,
+    alt: bool,
+) -> String {
+    let p = prec as i32;
     let digit = |i: i64| -> char {
         if i >= 0 && (i as usize) < d.len() {
             (b'0' + d[i as usize]) as char
@@ -471,7 +526,7 @@ pub(crate) fn fmt_float(x: f64, conv: char, prec: usize, bang: bool, alt: bool) 
             '0'
         }
     };
-    let exp = if x == 0.0 { 0 } else { point - 1 };
+    let exp = if zero { 0 } else { point - 1 };
     // %g picks %e or %f from the exponent, with the precision in
     // significant digits.
     let (form, prec) = match conv {
@@ -550,9 +605,16 @@ fn f_hex(a: &[Value]) -> Result<Value> {
         Value::Blob(b) => b.to_vec(),
         v => crate::value::text_bytes(&v.to_text()),
     };
-    Ok(Value::text(
-        bytes.iter().map(|b| format!("{b:02X}")).collect::<String>(),
-    ))
+    if bytes.len() > MAX_LENGTH / 2 {
+        return Err(too_big());
+    }
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in &bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    Ok(Value::text(out))
 }
 
 /// `unhex(X [, Y])`: the blob spelled by the hex digits of X, NULL if X
@@ -581,15 +643,23 @@ fn f_unhex(a: &[Value]) -> Result<Value> {
 }
 
 fn f_quote(a: &[Value]) -> Result<Value> {
+    let grows = match &a[0] {
+        Value::Blob(b) => b.len() as u64 * 2 + 3,
+        Value::Text(s) => s.len() as u64 + s.matches('\'').count() as u64 + 2,
+        _ => 0,
+    };
+    if grows > MAX_LENGTH as u64 {
+        return Err(too_big());
+    }
     Ok(Value::text(match &a[0] {
         Value::Null => "NULL".to_string(),
         Value::Int(i) => i.to_string(),
         Value::Real(r) => quote_real(*r),
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
-        Value::Blob(b) => format!(
-            "X'{}'",
-            b.iter().map(|b| format!("{b:02X}")).collect::<String>()
-        ),
+        Value::Blob(_) => match f_hex(a)? {
+            Value::Text(h) => format!("X'{h}'"),
+            _ => unreachable!("hex() always gives text"),
+        },
     }))
 }
 
@@ -619,13 +689,17 @@ fn quote_real(r: f64) -> String {
     out
 }
 
-fn extreme(a: &[Value], want: Ordering) -> Result<Value> {
+/// Scalar min() and max(). On ties SQLite's minmaxFunc keeps the later
+/// argument for min() and the earlier one for max(), which shows when equal
+/// values differ in type (`min(3.0, 3)` is 3) or in case under NOCASE.
+fn extreme(a: &[Value], want: Ordering, coll: Collation) -> Result<Value> {
     if a.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }
     let mut best = &a[0];
     for v in &a[1..] {
-        if v.compare(best, Collation::Binary) == want {
+        let c = v.compare(best, coll);
+        if c == want || (want == Ordering::Less && c == Ordering::Equal) {
             best = v;
         }
     }
@@ -633,11 +707,53 @@ fn extreme(a: &[Value], want: Ordering) -> Result<Value> {
 }
 
 fn f_min(a: &[Value]) -> Result<Value> {
-    extreme(a, Ordering::Less)
+    extreme(a, Ordering::Less, Collation::Binary)
 }
 
 fn f_max(a: &[Value]) -> Result<Value> {
-    extreme(a, Ordering::Greater)
+    extreme(a, Ordering::Greater, Collation::Binary)
+}
+
+fn f_min_nocase(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Less, Collation::NoCase)
+}
+
+fn f_max_nocase(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Greater, Collation::NoCase)
+}
+
+fn f_nullif_nocase(a: &[Value]) -> Result<Value> {
+    nullif_in(a, Collation::NoCase)
+}
+
+fn f_min_rtrim(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Less, Collation::RTrim)
+}
+
+fn f_max_rtrim(a: &[Value]) -> Result<Value> {
+    extreme(a, Ordering::Greater, Collation::RTrim)
+}
+
+fn f_nullif_rtrim(a: &[Value]) -> Result<Value> {
+    nullif_in(a, Collation::RTrim)
+}
+
+/// The functions that compare their arguments with a collating sequence
+/// (SQLite's SQLITE_FUNC_NEEDCOLL: min, max and nullif). Given the
+/// collation of the first argument that has one, returns the variant that
+/// compares with it; `None` keeps the BINARY implementation.
+pub fn collated_scalar(name: &str, coll: Collation) -> Option<ScalarFn> {
+    let f: ScalarFn = match (name, coll) {
+        (_, Collation::Binary) => return None,
+        ("min", Collation::NoCase) => f_min_nocase,
+        ("max", Collation::NoCase) => f_max_nocase,
+        ("nullif", Collation::NoCase) => f_nullif_nocase,
+        ("min", Collation::RTrim) => f_min_rtrim,
+        ("max", Collation::RTrim) => f_max_rtrim,
+        ("nullif", Collation::RTrim) => f_nullif_rtrim,
+        _ => return None,
+    };
+    Some(f)
 }
 
 thread_local! {
@@ -837,6 +953,11 @@ fn f_sign(a: &[Value]) -> Result<Value> {
 }
 
 fn f_concat(a: &[Value]) -> Result<Value> {
+    if a.iter().map(|v| value_len(v).max(24) as u64).sum::<u64>() > MAX_LENGTH as u64
+        && a.iter().map(|v| v.to_text().len() as u64).sum::<u64>() > MAX_LENGTH as u64
+    {
+        return Err(too_big());
+    }
     Ok(Value::text(
         a.iter().map(|v| v.to_text()).collect::<String>(),
     ))
@@ -854,6 +975,11 @@ fn f_concat_ws(a: &[Value]) -> Result<Value> {
         .map(|v| v.to_text())
         .filter(|t| !t.is_empty())
         .collect();
+    let total = parts.iter().map(|p| p.len() as u64).sum::<u64>()
+        + sep.len() as u64 * parts.len().saturating_sub(1) as u64;
+    if total > MAX_LENGTH as u64 {
+        return Err(too_big());
+    }
     Ok(Value::text(parts.join(&sep)))
 }
 
@@ -1130,7 +1256,13 @@ fn f_printf(a: &[Value]) -> Result<Value> {
             }
             'f' | 'e' | 'E' | 'g' | 'G' => {
                 let r = v.to_real();
-                let body = fmt_float(r.abs(), conv, prec.unwrap_or(6), bang, alt);
+                let body = if zero && r.is_infinite() {
+                    // With the 0 flag SQLite prints an infinity as the
+                    // digit 9 followed by 999 zeros (sqlite3_str_vappendf).
+                    fmt_digits(vec![9], 1000, false, conv, prec.unwrap_or(6), bang, alt)
+                } else {
+                    fmt_float(r.abs(), conv, prec.unwrap_or(6), bang, alt)
+                };
                 format!("{}{}", sign(r < 0.0), body)
             }
             'x' | 'X' | 'o' => {
@@ -1148,12 +1280,14 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                 };
                 format!("{prefix}{digits}")
             }
-            // SQLite repeats the character `precision` times.
+            // SQLite repeats the character `precision` times. An empty
+            // argument gives its terminating NUL byte.
             'c' => text_arg(v)
                 .chars()
                 .next()
-                .map(|c| c.to_string().repeat(prec.unwrap_or(1).max(1)))
-                .unwrap_or_default(),
+                .unwrap_or('\0')
+                .to_string()
+                .repeat(prec.unwrap_or(1).max(1)),
             's' | 'z' => {
                 let s = text_arg(v);
                 match prec {
@@ -1161,7 +1295,10 @@ fn f_printf(a: &[Value]) -> Result<Value> {
                     None => s,
                 }
             }
+            // %q and %w print a NULL argument as "(NULL)".
+            'q' | 'w' if v.is_null() => "(NULL)".into(),
             'q' => text_arg(v).replace('\'', "''"),
+            'w' => text_arg(v).replace('"', "\"\""),
             'Q' => {
                 if v.is_null() {
                     "NULL".into()
@@ -1392,12 +1529,15 @@ impl Kbn {
         }
     }
 
+    /// The sum as sqlite3 3.45.1's sumFinalize computes it: the error term
+    /// is dropped only when it is NaN. If the sum itself overflowed
+    /// (`1e308 + 1e308`), the error term is -Inf and the result NaN, which
+    /// SQLite reports as NULL.
     fn value(&self) -> f64 {
-        let v = self.sum + self.err;
-        if v.is_nan() {
+        if self.err.is_nan() {
             self.sum
         } else {
-            v
+            self.sum + self.err
         }
     }
 }
@@ -1413,6 +1553,9 @@ pub struct AggState {
     overflow: bool,
     best: Option<Value>,
     text: Option<String>,
+    /// group_concat's result passed [`MAX_LENGTH`]: it stops growing and
+    /// `finish` fails, as SQLite does.
+    too_long: bool,
     distinct: Option<HashSet<Vec<u8>>>,
     coll: Collation,
 }
@@ -1428,6 +1571,7 @@ impl AggState {
             overflow: false,
             best: None,
             text: None,
+            too_long: false,
             distinct: if distinct { Some(HashSet::new()) } else { None },
             coll,
         }
@@ -1435,6 +1579,17 @@ impl AggState {
 
     /// Feed one row. Returns true when a min/max aggregate found a new
     /// extreme (the caller then remembers that row for bare columns).
+    /// Whether a min()/max() has taken a value yet.
+    pub fn has_best(&self) -> bool {
+        self.best.is_some()
+    }
+
+    /// group_concat's result passed [`MAX_LENGTH`]: the statement fails now,
+    /// without reading the rest of its rows.
+    pub fn too_long(&self) -> bool {
+        self.too_long
+    }
+
     pub fn step(&mut self, args: &[Value]) -> bool {
         if self.func == AggFunc::CountStar {
             self.count += 1;
@@ -1454,6 +1609,12 @@ impl AggState {
             match crate::json::from_sql(last) {
                 Ok(j) => crate::json::write(&j, &mut item),
                 Err(_) => self.overflow = true,
+            }
+            let have = self.text.as_ref().map_or(0, |t| t.len() + 1);
+            if self.too_long || have + item.len() + 2 > MAX_LENGTH {
+                self.too_long = true;
+                self.text = None;
+                return false;
             }
             let t = self.text.get_or_insert_with(String::new);
             if self.count > 0 {
@@ -1477,7 +1638,9 @@ impl AggState {
         self.count += 1;
         match self.func {
             AggFunc::Sum | AggFunc::Total | AggFunc::Avg => {
-                match v.clone().apply_numeric_for_compare() {
+                // sqlite3_value_numeric_type(): text written as a real
+                // ('3.0', '1e3') adds as a real, so sum() returns a real.
+                match numeric_type(v) {
                     Value::Int(i) => {
                         if !self.approx {
                             match self.isum.checked_add(i) {
@@ -1525,12 +1688,19 @@ impl AggState {
                     Some(s) => s.to_text(),
                     None => ",".to_string(),
                 };
+                let v = v.to_text();
+                let have = self.text.as_ref().map_or(0, |t| t.len() + sep.len());
+                if self.too_long || have + v.len() > MAX_LENGTH {
+                    self.too_long = true;
+                    self.text = None;
+                    return false;
+                }
                 match &mut self.text {
                     Some(t) => {
                         t.push_str(&sep);
-                        t.push_str(&v.to_text());
+                        t.push_str(&v);
                     }
-                    None => self.text = Some(v.to_text()),
+                    None => self.text = Some(v),
                 }
             }
             AggFunc::Count
@@ -1542,6 +1712,9 @@ impl AggState {
     }
 
     pub fn finish(&self) -> Result<Value> {
+        if self.too_long {
+            return Err(too_big());
+        }
         Ok(match self.func {
             AggFunc::JsonGroupArray | AggFunc::JsonGroupObject => {
                 if self.overflow {
@@ -1562,12 +1735,12 @@ impl AggState {
                     if self.overflow {
                         return Err(Error::Runtime("integer overflow".into()));
                     }
-                    Value::Real(self.kbn.value())
+                    finite(self.kbn.value())
                 } else {
                     Value::Int(self.isum)
                 }
             }
-            AggFunc::Total => Value::Real(if self.approx {
+            AggFunc::Total => finite(if self.approx {
                 self.kbn.value()
             } else {
                 self.isum as f64
@@ -1581,7 +1754,7 @@ impl AggState {
                     } else {
                         self.isum as f64
                     };
-                    Value::Real(s / self.count as f64)
+                    finite(s / self.count as f64)
                 }
             }
             AggFunc::Min | AggFunc::Max => self.best.clone().unwrap_or(Value::Null),

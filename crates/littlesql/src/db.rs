@@ -67,6 +67,8 @@ pub struct Database {
     /// Set when a constraint failed under FAIL (1) or ROLLBACK (2), which
     /// end a statement differently from ABORT.
     pub(crate) conflict_end: std::cell::Cell<u8>,
+    /// Foreign key enforcement (`PRAGMA foreign_keys`, off by default).
+    pub(crate) fk: crate::fkey::FkState,
     /// Open savepoints, outermost first, each with the state to return to.
     pub(crate) savepoints: RefCell<Vec<(String, Savepoints)>>,
     /// The transaction was started by SAVEPOINT (not BEGIN), so releasing
@@ -134,6 +136,7 @@ impl Database {
             schema: RefCell::new(Rc::new(Schema::default())),
             explicit_txn: std::cell::Cell::new(false),
             conflict_end: std::cell::Cell::new(0),
+            fk: crate::fkey::FkState::default(),
             savepoints: RefCell::new(Vec::new()),
             savepoint_txn: std::cell::Cell::new(false),
             files: RefCell::new(files),
@@ -355,7 +358,15 @@ impl Database {
 
     fn run(&self, stmt: &Stmt, text: &str) -> Result<ResultSet> {
         match stmt {
-            Stmt::Select(sel) => self.run_select(sel, true),
+            Stmt::Select(sel) => {
+                let rs = self.run_select(sel, true);
+                // A statement that ends its own transaction ends
+                // `defer_foreign_keys` too, as in SQLite.
+                if !self.explicit_txn.get() {
+                    self.fk.defer.set(false);
+                }
+                rs
+            }
             Stmt::Explain { query_plan, stmt } => {
                 let Stmt::Select(sel) = stmt.as_ref() else {
                     return Err(Error::Unsupported(
@@ -413,7 +424,17 @@ impl Database {
             ..Default::default()
         };
         let schema = self.schema();
-        match name.to_ascii_lowercase().as_str() {
+        let lname = name.to_ascii_lowercase();
+        // Pragmas that read tables end their own transaction, and with it
+        // `defer_foreign_keys`, as a SELECT does.
+        if matches!(
+            lname.as_str(),
+            "foreign_key_check" | "integrity_check" | "quick_check"
+        ) && !self.explicit_txn.get()
+        {
+            self.fk.defer.set(false);
+        }
+        match lname.as_str() {
             "page_size" => Ok(one("page_size", Value::Int(pager.page_size() as i64))),
             "page_count" => Ok(one("page_count", Value::Int(pager.page_count() as i64))),
             "encoding" => Ok(one(
@@ -468,6 +489,43 @@ impl Database {
                     ..Default::default()
                 })
             }
+            "foreign_keys" => {
+                if let Some(v) = value {
+                    // Like SQLite: no effect inside a transaction.
+                    if !self.explicit_txn.get() {
+                        self.fk.on.set(crate::fkey::truthy(v));
+                    }
+                    return Ok(ResultSet::default());
+                }
+                Ok(one("foreign_keys", Value::Int(self.fk.on.get() as i64)))
+            }
+            "defer_foreign_keys" => {
+                if let Some(v) = value {
+                    self.fk.defer.set(crate::fkey::truthy(v));
+                    return Ok(ResultSet::default());
+                }
+                Ok(one(
+                    "defer_foreign_keys",
+                    Value::Int(self.fk.defer.get() as i64),
+                ))
+            }
+            "foreign_key_check" => {
+                let file = match (db, value) {
+                    (Some(d), _) => d.to_string(),
+                    (None, Some(t)) => schema
+                        .table_in(None, t)?
+                        .map(|t| self.file_name(t.file()))
+                        .unwrap_or_else(|| "main".into()),
+                    (None, None) => "main".into(),
+                };
+                Ok(ResultSet {
+                    columns: ["table", "rowid", "parent", "fkid"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows: crate::fkey::check(self, &file, value)?,
+                    ..Default::default()
+                })
+            }
             n if crate::pragma::columns(n).is_some() => {
                 let (cols, _) = crate::pragma::columns(n).unwrap();
                 Ok(ResultSet {
@@ -491,6 +549,7 @@ impl Database {
         self.explicit_txn.set(false);
         self.savepoints.borrow_mut().clear();
         self.savepoint_txn.set(false);
+        crate::fkey::end_transaction(self);
         let _ = self.reload_schema();
     }
 

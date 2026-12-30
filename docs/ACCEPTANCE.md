@@ -20,6 +20,7 @@ the playground smoke test) and `node`.
 | A2.1 | M2 | sqllogictest sample runs in read mode, at or above the floor | `slt run --mode read --min-rate <FLOOR> corpus/test` (sample from `tests/slt/SAMPLE`) |
 | A2.2 | M2 | Results written | `results/slt-read.json` exists |
 | A3.1 | M3 | Differential suite passes | `slt diff tests/differential` reports no mismatch except statements marked `-- known-failure:` (which still count as failures in the published rate) |
+| A3.2 | M3 | Comparison fuzzing matches sqlite3 | `slt fuzz --seed 1 --count 3000 tests/differential/fixtures` reports no mismatch (random SELECTs over the `types` fixture, same queries every run) |
 | A4.1 | M4 | Planner chooses the same plans as SQLite | For every query in `tests/explain/*.sql`, `EXPLAIN QUERY PLAN` output is identical to sqlite3's |
 | A4.2 | M4 | select5 (64-table joins) finishes | `select5.test` runs with zero failures within the per-statement time limit |
 | A5.1 | M5 | Playground builds and is small | `scripts/build-playground.sh`; every file under `playground/dist/` < 25 MiB |

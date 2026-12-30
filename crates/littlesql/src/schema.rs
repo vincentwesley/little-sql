@@ -120,6 +120,11 @@ pub struct Table {
     /// The PRIMARY KEY's own ON CONFLICT clause (for the rowid of an
     /// INTEGER PRIMARY KEY, or a WITHOUT ROWID key).
     pub pk_conflict: Option<ast::OnConflict>,
+    /// FOREIGN KEY constraints of this table (it is the child), in the
+    /// order they were declared.
+    pub fks: Vec<ast::ForeignKey>,
+    /// The declared PRIMARY KEY columns, in key order (empty if none).
+    pub declared_pk: Vec<usize>,
 }
 
 impl Table {
@@ -322,7 +327,7 @@ pub(crate) fn auto_index_slots(ct: &CreateTable, table: &Table) -> Result<Vec<Au
                 }
             }
             TableConstraint::Unique(cols, oc) => add(resolve(cols)?, true, *oc, &mut keys),
-            TableConstraint::Check(_) | TableConstraint::Other => {}
+            TableConstraint::Check(_) | TableConstraint::ForeignKey(_) => {}
         }
     }
     Ok(keys)
@@ -380,6 +385,64 @@ fn generated_order(columns: &[Column]) -> Result<Vec<usize>> {
     }
 }
 
+/// The foreign keys of a `CREATE TABLE` in declaration order (column
+/// clauses first, as they come before table constraints), checked as
+/// SQLite checks them when the table is created.
+fn foreign_keys_of(ct: &CreateTable) -> Result<Vec<ast::ForeignKey>> {
+    let mut out = Vec::new();
+    for c in &ct.columns {
+        for fk in &c.references {
+            if fk.parent_columns.len() > 1 {
+                return Err(Error::Sql(format!(
+                    "foreign key on {} should reference only one column of table {}",
+                    c.name, fk.parent
+                )));
+            }
+            out.push(fk.clone());
+        }
+    }
+    for tc in &ct.constraints {
+        if let TableConstraint::ForeignKey(fk) = tc {
+            if !fk.parent_columns.is_empty() && fk.parent_columns.len() != fk.columns.len() {
+                return Err(Error::Sql(
+                    "number of columns in foreign key does not match the number of columns in the referenced table"
+                        .into(),
+                ));
+            }
+            for name in &fk.columns {
+                if !ct.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+                    return Err(Error::Sql(format!(
+                        "unknown column \"{name}\" in foreign key definition"
+                    )));
+                }
+            }
+            out.push(fk.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The declared PRIMARY KEY columns, in key order.
+fn declared_pk_of(ct: &CreateTable, columns: &[Column]) -> Vec<usize> {
+    let mut out: Vec<usize> = ct
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.primary_key)
+        .map(|(i, _)| i)
+        .collect();
+    for tc in &ct.constraints {
+        if let TableConstraint::PrimaryKey(cols, _) = tc {
+            out.extend(cols.iter().filter_map(|c| {
+                c.name
+                    .as_ref()
+                    .and_then(|n| columns.iter().position(|k| k.name.eq_ignore_ascii_case(n)))
+            }));
+        }
+    }
+    out
+}
+
 /// Build a table definition from its parsed `CREATE TABLE`.
 pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Result<Table> {
     let mut columns = Vec::new();
@@ -429,6 +492,8 @@ pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Res
         ));
     }
     let gen_order = generated_order(&columns)?;
+    let fks = foreign_keys_of(ct)?;
+    let declared_pk = declared_pk_of(ct, &columns);
     let mut table = Table {
         name: name.to_string(),
         root,
@@ -457,6 +522,8 @@ pub fn table_from_ast(ct: &CreateTable, name: &str, root: u32, sql: &str) -> Res
         autoincrement: ct.columns.iter().any(|c| c.autoincrement),
         sql: sql.to_string(),
         row_estimate: Cell::new(None),
+        fks,
+        declared_pk,
         pager: None,
         strict: ct.strict,
         gen_order,

@@ -6,7 +6,7 @@ fetched by `scripts/fetch-sqllogictest.sh` from a pinned commit
 (`c93ac416f05635ff5cc490009add936d9753d01d` of
 [gregrahn/sqllogictest](https://github.com/gregrahn/sqllogictest), a GitHub
 mirror of [SQLite's own repository](https://sqlite.org/sqllogictest)).
-The tests are public domain. Nothing from the corpus is committed here.
+The tests may be used under GPL, BSD, MIT or CC0. Nothing from the corpus is committed here.
 
 The sample takes about 15 seconds on four cores. The full set runs with
 `scripts/slt-full.sh` (about a minute on eight cores, after a 1.1 GB fetch).
